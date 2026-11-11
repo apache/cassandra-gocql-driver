@@ -745,87 +745,111 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 		}
 	}
 
-	var (
-		fallbackIter NextHost
-		i, j, k      int
-		remote       [][]*HostInfo
-		tierer       HostTierer
-		tiererOk     bool
-		maxTier      uint
-	)
+	it := &tokenAwareHostIter{
+		policy:   t,
+		qry:      qry,
+		replicas: replicas,
+	}
+	if tierer, ok := t.fallback.(HostTierer); ok {
+		it.tierer = tierer
+		if t.nonLocalReplicasFallback {
+			it.remote = make([][]*HostInfo, tierer.MaxHostTier())
+		}
+	} else if t.nonLocalReplicasFallback {
+		it.remote = make([][]*HostInfo, 1)
+	}
+	it.selected = it.selectedBuf[:0]
+	return it.next
+}
 
-	if tierer, tiererOk = t.fallback.(HostTierer); tiererOk {
-		maxTier = tierer.MaxHostTier()
-	} else {
-		maxTier = 1
+// tokenAwareHostIter yields the local replicas of a token, then (with
+// NonLocalReplicasFallback) the remote replicas by tier, then the hosts of the
+// fallback policy that were not yet returned. Iteration state lives in this one
+// allocation, and selectedBuf records the first replicas returned, so the
+// common case of using the first replica allocates nothing more.
+type tokenAwareHostIter struct {
+	policy   *tokenAwareHostPolicy
+	qry      ExecutableStatement
+	replicas []*HostInfo
+	tierer   HostTierer
+	remote   [][]*HostInfo
+	i, j, k  int
+
+	selected    []*HostInfo
+	selectedBuf [3]*HostInfo
+
+	// fallback and used are only needed once all replicas have been tried.
+	fallback NextHost
+	used     map[*HostInfo]bool
+}
+
+func (it *tokenAwareHostIter) next() SelectedHost {
+	t := it.policy
+	for it.i < len(it.replicas) {
+		h := it.replicas[it.i]
+		it.i++
+
+		var tier uint
+		if it.tierer != nil {
+			tier = it.tierer.HostTier(h)
+		} else if t.fallback.IsLocal(h) {
+			tier = 0
+		} else {
+			tier = 1
+		}
+
+		if tier != 0 {
+			if t.nonLocalReplicasFallback {
+				it.remote[tier-1] = append(it.remote[tier-1], h)
+			}
+			continue
+		}
+
+		if h.IsUp() {
+			return it.selectReplica(h)
+		}
 	}
 
 	if t.nonLocalReplicasFallback {
-		remote = make([][]*HostInfo, maxTier)
-	}
-
-	used := make(map[*HostInfo]bool, len(replicas))
-	return func() SelectedHost {
-		for i < len(replicas) {
-			h := replicas[i]
-			i++
-
-			var tier uint
-			if tiererOk {
-				tier = tierer.HostTier(h)
-			} else if t.fallback.IsLocal(h) {
-				tier = 0
-			} else {
-				tier = 1
-			}
-
-			if tier != 0 {
-				if t.nonLocalReplicasFallback {
-					remote[tier-1] = append(remote[tier-1], h)
-				}
+		for it.j < len(it.remote) {
+			// A tier can be empty, as when no other rack of the local
+			// data center holds a replica.
+			if it.k >= len(it.remote[it.j]) {
+				it.j++
+				it.k = 0
 				continue
 			}
+			h := it.remote[it.j][it.k]
+			it.k++
 
 			if h.IsUp() {
-				used[h] = true
-				return (*selectedHost)(h)
+				return it.selectReplica(h)
 			}
 		}
-
-		if t.nonLocalReplicasFallback {
-			for j < len(remote) {
-				// A tier can be empty, as when no other rack of the local
-				// data center holds a replica.
-				if k >= len(remote[j]) {
-					j++
-					k = 0
-					continue
-				}
-				h := remote[j][k]
-				k++
-
-				if h.IsUp() {
-					used[h] = true
-					return (*selectedHost)(h)
-				}
-			}
-		}
-
-		if fallbackIter == nil {
-			// fallback
-			fallbackIter = t.fallback.Pick(qry)
-		}
-
-		// filter the token aware selected hosts from the fallback hosts
-		for fallbackHost := fallbackIter(); fallbackHost != nil; fallbackHost = fallbackIter() {
-			if !used[fallbackHost.Info()] {
-				used[fallbackHost.Info()] = true
-				return fallbackHost
-			}
-		}
-
-		return nil
 	}
+
+	if it.fallback == nil {
+		it.fallback = t.fallback.Pick(it.qry)
+		it.used = make(map[*HostInfo]bool, len(it.selected))
+		for _, h := range it.selected {
+			it.used[h] = true
+		}
+	}
+
+	// filter the token aware selected hosts from the fallback hosts
+	for fallbackHost := it.fallback(); fallbackHost != nil; fallbackHost = it.fallback() {
+		if !it.used[fallbackHost.Info()] {
+			it.used[fallbackHost.Info()] = true
+			return fallbackHost
+		}
+	}
+
+	return nil
+}
+
+func (it *tokenAwareHostIter) selectReplica(h *HostInfo) SelectedHost {
+	it.selected = append(it.selected, h)
+	return (*selectedHost)(h)
 }
 
 // Always require metadata for token-aware host selection.
