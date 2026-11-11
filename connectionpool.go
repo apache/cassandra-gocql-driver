@@ -309,6 +309,10 @@ type hostConnPool struct {
 	// restart a fill that gave up on filling the pool's slots. It is zero when
 	// the last fill did not give up.
 	retryFillAt atomic.Int64
+	// untargetedUntil is the time, in Unix nanoseconds, until which the pool
+	// does not target new connections at slots, because a targeted connection
+	// landed in another slot.
+	untargetedUntil atomic.Int64
 
 	pos    uint32
 	logger StructuredLogger
@@ -322,8 +326,11 @@ type hostConnPool struct {
 // publishes a new snapshot, so picking a connection takes no lock.
 type hostPoolState struct {
 	// layout is nil until the pool's first connection is established.
-	layout  HostLayout
-	perSlot int
+	layout HostLayout
+	// supported holds the SUPPORTED options of the newest connection that fits
+	// the layout.
+	supported map[string][]string
+	perSlot   int
 	// want is the number of connections the pool is filled to.
 	want  int
 	slots [][]*Conn
@@ -339,6 +346,11 @@ type hostPoolState struct {
 // of slots. A server that assigns new connections to its least connected slot
 // fills the remaining slots sooner while spares are held.
 const maxSparesPerSlot = 2
+
+// targetMissCooldown is how long a pool stops targeting new connections at
+// slots after a targeted connection landed in another slot or failed its
+// handshake.
+const targetMissCooldown = 5 * time.Minute
 
 // errSlotsNotFilled is returned by a fill that gave up because every new
 // connection landed in a slot that was already full.
@@ -511,7 +523,7 @@ func (pool *hostConnPool) runFill() {
 	// fill only the first connection synchronously
 	hostMarkedUp := false
 	if startCount == 0 {
-		placed, err := pool.connect()
+		placed, err := pool.connect(nil)
 		pool.logConnectErr(err)
 
 		if err != nil {
@@ -553,12 +565,11 @@ func (pool *hostConnPool) fillSlots() error {
 	reconnectionPolicy := pool.session.cfg.ReconnectionPolicy
 	for unproductive := 0; ; {
 		st := pool.state.Load()
-		missing := st.want - len(st.all)
-		if st.closed || missing <= 0 {
+		if st.closed || len(st.all) >= st.want {
 			return nil
 		}
 
-		filled, err := pool.connectMany(missing)
+		filled, err := pool.connectMany(pool.dialTargets(st))
 		if err != nil {
 			return err
 		}
@@ -645,20 +656,40 @@ func (pool *hostConnPool) fillingStopped(err error) {
 	}
 }
 
-// connectMany creates count connections concurrently. It returns how many of
-// them filled a slot, and an error if any of them failed.
-func (pool *hostConnPool) connectMany(count int) (int, error) {
+// dialTargets returns one entry for every connection st is missing. The
+// entries target the slots the connections are missing from when the host's
+// dialer can target them, and are nil otherwise.
+func (pool *hostConnPool) dialTargets(st *hostPoolState) []*DialTarget {
+	_, targetedDialer := pool.session.connCfg.HostDialer.(TargetedHostDialer)
+	target := targetedDialer && len(st.slots) > 1 && time.Now().UnixNano() >= pool.untargetedUntil.Load()
+
+	var targets []*DialTarget
+	for slot, conns := range st.slots {
+		for i := len(conns); i < st.perSlot; i++ {
+			if !target {
+				targets = append(targets, nil)
+				continue
+			}
+			targets = append(targets, &DialTarget{Slot: slot, Slots: len(st.slots), Supported: st.supported})
+		}
+	}
+	return targets
+}
+
+// connectMany creates a connection for each target concurrently. It returns
+// how many of them filled a slot, and an error if any of them failed.
+func (pool *hostConnPool) connectMany(targets []*DialTarget) (int, error) {
 	var (
 		wg         sync.WaitGroup
 		mu         sync.Mutex
 		filled     int
 		connectErr error
 	)
-	wg.Add(count)
-	for i := 0; i < count; i++ {
-		go func() {
+	wg.Add(len(targets))
+	for _, target := range targets {
+		go func(target *DialTarget) {
 			defer wg.Done()
-			ok, err := pool.connect()
+			ok, err := pool.connect(target)
 			pool.logConnectErr(err)
 
 			mu.Lock()
@@ -669,7 +700,7 @@ func (pool *hostConnPool) connectMany(count int) (int, error) {
 			if err != nil {
 				connectErr = err
 			}
-		}()
+		}(target)
 	}
 	// wait for all connections are done
 	wg.Wait()
@@ -677,16 +708,24 @@ func (pool *hostConnPool) connectMany(count int) (int, error) {
 	return filled, connectErr
 }
 
-// connect creates a new connection to the host and adds it to the pool. It
-// reports whether the connection filled a slot.
-func (pool *hostConnPool) connect() (filled bool, err error) {
+// connect creates a new connection to the host, for target if it is not nil,
+// and adds it to the pool. It reports whether the connection filled a slot.
+func (pool *hostConnPool) connect(target *DialTarget) (filled bool, err error) {
 	// TODO: provide a more robust connection retry mechanism, we should also
 	// be able to detect hosts that come up by trying to connect to downed ones.
 	// try to connect
 	var conn *Conn
 	reconnectionPolicy := pool.session.cfg.ReconnectionPolicy
 	for retries := 0; ; retries++ {
-		conn, err = pool.session.connect(pool.session.ctx, pool.host, pool)
+		conn, err = pool.session.connect(pool.session.ctx, pool.host, pool, target)
+		var handshakeErr *targetedHandshakeError
+		if errors.As(err, &handshakeErr) {
+			// Targeted connections reach something that does not complete
+			// the handshake, so stop targeting and connect untargeted at once.
+			pool.targetedHandshakeFailed(handshakeErr.err)
+			target = nil
+			conn, err = pool.session.connect(pool.session.ctx, pool.host, pool, nil)
+		}
 		if err == nil {
 			break
 		}
@@ -741,7 +780,7 @@ func (pool *hostConnPool) place(conn *Conn) (filled bool, toClose []*Conn) {
 
 	e := st.edit()
 	if e.layout == nil {
-		e.reset(pool.newLayout(conn), pool.size)
+		e.reset(pool.newLayout(conn), conn.supported, pool.size)
 		pool.logger.Debug("Pool built the host's connection layout.",
 			NewLogFieldIP("host_addr", pool.host.ConnectAddress()), NewLogFieldString("host_id", pool.host.HostID()),
 			NewLogFieldInt("slots", len(e.slots)), NewLogFieldInt("conns_per_slot", e.perSlot))
@@ -750,7 +789,7 @@ func (pool *hostConnPool) place(conn *Conn) (filled bool, toClose []*Conn) {
 	slot, ok := pool.slotOf(e.layout, len(e.slots), conn)
 	if !ok {
 		oldSlots := len(e.slots)
-		toClose = e.relayout(pool, pool.newLayout(conn))
+		toClose = e.relayout(pool, pool.newLayout(conn), conn.supported)
 		pool.logger.Warning("Pool rebuilt the host's connection layout because a new connection did not fit it.",
 			NewLogFieldIP("host_addr", pool.host.ConnectAddress()), NewLogFieldString("host_id", pool.host.HostID()),
 			NewLogFieldInt("old_slots", oldSlots), NewLogFieldInt("slots", len(e.slots)),
@@ -765,6 +804,13 @@ func (pool *hostConnPool) place(conn *Conn) (filled bool, toClose []*Conn) {
 		}
 	}
 
+	if t := conn.target; t != nil && t.Slots == len(e.slots) && t.Slot != slot {
+		pool.targetMissed(t.Slot, slot)
+	}
+	// The host may have changed options that do not change its layout, such
+	// as the ports a targeted dialer connects to.
+	e.supported = conn.supported
+
 	filled = e.add(slot, conn)
 	if !filled && !e.spare(slot, conn) {
 		toClose = append(toClose, conn)
@@ -775,6 +821,37 @@ func (pool *hostConnPool) place(conn *Conn) (filled bool, toClose []*Conn) {
 
 	pool.state.Store(e.state())
 	return filled, toClose
+}
+
+// targetMissed records that a connection targeted at slot want landed in slot
+// got, and stops targeting new connections for targetMissCooldown.
+func (pool *hostConnPool) targetMissed(want, got int) {
+	if !pool.stopTargeting() {
+		return
+	}
+	pool.logger.Warning("Pool stopped targeting connections at slots because a targeted connection landed in another slot. Check for NAT or address translation that changes source ports.",
+		NewLogFieldIP("host_addr", pool.host.ConnectAddress()), NewLogFieldString("host_id", pool.host.HostID()),
+		NewLogFieldInt("target_slot", want), NewLogFieldInt("slot", got),
+		NewLogFieldString("cooldown", targetMissCooldown.String()))
+}
+
+// targetedHandshakeFailed records that a targeted connection failed its
+// handshake with err, and stops targeting new connections for
+// targetMissCooldown.
+func (pool *hostConnPool) targetedHandshakeFailed(err error) {
+	if !pool.stopTargeting() {
+		return
+	}
+	pool.logger.Warning("Pool stopped targeting connections at slots because the handshake of a targeted connection failed. Check what the host dialer's targeted connections reach.",
+		NewLogFieldIP("host_addr", pool.host.ConnectAddress()), NewLogFieldString("host_id", pool.host.HostID()),
+		NewLogFieldError("err", err), NewLogFieldString("cooldown", targetMissCooldown.String()))
+}
+
+// stopTargeting stops targeting new connections at slots for
+// targetMissCooldown, and reports whether the pool was targeting until now.
+func (pool *hostConnPool) stopTargeting() bool {
+	until := time.Now().Add(targetMissCooldown).UnixNano()
+	return pool.untargetedUntil.Swap(until) <= time.Now().UnixNano()
 }
 
 // newLayout returns the layout of the pool's host given the options of conn.
@@ -853,20 +930,22 @@ func (pool *hostConnPool) removeConn(conn *Conn) (open, short bool) {
 // hostPoolEdit is a mutable copy of a hostPoolState, used under hostConnPool.mu
 // to build the next snapshot.
 type hostPoolEdit struct {
-	layout  HostLayout
-	perSlot int
-	slots   [][]*Conn
-	spares  [][]*Conn
-	nSpares int
+	layout    HostLayout
+	supported map[string][]string
+	perSlot   int
+	slots     [][]*Conn
+	spares    [][]*Conn
+	nSpares   int
 }
 
 func (st *hostPoolState) edit() *hostPoolEdit {
 	return &hostPoolEdit{
-		layout:  st.layout,
-		perSlot: st.perSlot,
-		slots:   copySlots(st.slots),
-		spares:  copySlots(st.spares),
-		nSpares: st.nSpares,
+		layout:    st.layout,
+		supported: st.supported,
+		perSlot:   st.perSlot,
+		slots:     copySlots(st.slots),
+		spares:    copySlots(st.spares),
+		nSpares:   st.nSpares,
 	}
 }
 
@@ -878,10 +957,12 @@ func copySlots(slots [][]*Conn) [][]*Conn {
 	return c
 }
 
-// reset empties e and organizes it by layout, for a pool of size connections.
-func (e *hostPoolEdit) reset(layout HostLayout, size int) {
+// reset empties e and organizes it by layout, built from supported, for a
+// pool of size connections.
+func (e *hostPoolEdit) reset(layout HostLayout, supported map[string][]string, size int) {
 	slots := layout.Slots()
 	e.layout = layout
+	e.supported = supported
 	e.perSlot = (size + slots - 1) / slots
 	e.slots = make([][]*Conn, slots)
 	e.spares = make([][]*Conn, slots)
@@ -890,9 +971,9 @@ func (e *hostPoolEdit) reset(layout HostLayout, size int) {
 
 // relayout moves e's connections into layout. It returns the connections that
 // do not fit, which the caller must close.
-func (e *hostPoolEdit) relayout(pool *hostConnPool, layout HostLayout) (misfits []*Conn) {
+func (e *hostPoolEdit) relayout(pool *hostConnPool, layout HostLayout, supported map[string][]string) (misfits []*Conn) {
 	old := append(e.allConns(), e.allSpares()...)
-	e.reset(layout, pool.size)
+	e.reset(layout, supported, pool.size)
 
 	for _, conn := range old {
 		slot, ok := pool.slotOf(layout, len(e.slots), conn)
@@ -985,12 +1066,13 @@ func (e *hostPoolEdit) allSpares() []*Conn {
 
 func (e *hostPoolEdit) state() *hostPoolState {
 	return &hostPoolState{
-		layout:  e.layout,
-		perSlot: e.perSlot,
-		want:    e.perSlot * len(e.slots),
-		slots:   e.slots,
-		all:     e.allConns(),
-		spares:  e.spares,
-		nSpares: e.nSpares,
+		layout:    e.layout,
+		supported: e.supported,
+		perSlot:   e.perSlot,
+		want:      e.perSlot * len(e.slots),
+		slots:     e.slots,
+		all:       e.allConns(),
+		spares:    e.spares,
+		nSpares:   e.nSpares,
 	}
 }

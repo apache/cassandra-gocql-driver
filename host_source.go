@@ -184,6 +184,12 @@ type HostInfo struct {
 	state            nodeState
 	schemaVersion    string
 	tokens           []string
+
+	// untranslatedAddress is the connect address the host reported before
+	// translator, the session's AddressTranslator, translated it. Both are
+	// nil when the address was not translated.
+	untranslatedAddress net.IP
+	translator          AddressTranslator
 }
 
 // NewHostInfoFromAddrPort creates HostInfo with provided connectAddress and port.
@@ -449,6 +455,10 @@ func (h *HostInfo) update(from *HostInfo) {
 	if h.tokens == nil {
 		h.tokens = from.tokens
 	}
+	if h.translator == nil {
+		h.untranslatedAddress = from.untranslatedAddress
+		h.translator = from.translator
+	}
 }
 
 func (h *HostInfo) IsUp() bool {
@@ -478,6 +488,24 @@ func (h *HostInfo) ConnectAddressAndPort() string {
 	defer h.mu.RUnlock()
 	addr, _ := h.connectAddressLocked()
 	return net.JoinHostPort(addr.String(), strconv.Itoa(h.port))
+}
+
+// ConnectAddressForPort returns the address and port at which to reach port
+// on the host, for a port the host advertises for its own address, such as
+// one in the SUPPORTED options of its connections. When
+// ClusterConfig.AddressTranslator translated the host's address, it is
+// applied to the untranslated address and port, as it is for the CQL port;
+// otherwise the result is ConnectAddress and port. A HostDialer that connects
+// to a port other than Port must use it.
+func (h *HostInfo) ConnectAddressForPort(port int) (net.IP, int) {
+	h.mu.RLock()
+	untranslated, translator := h.untranslatedAddress, h.translator
+	addr, _ := h.connectAddressLocked()
+	h.mu.RUnlock()
+	if translator == nil {
+		return addr, port
+	}
+	return translator.Translate(untranslated, port)
 }
 
 func (h *HostInfo) String() string {
@@ -701,10 +729,13 @@ func newHostInfoFromRow(s *Session, defaultAddr net.IP, defaultPort int, row map
 	host.connectAddress, _ = host.connectAddressLocked()
 
 	if s != nil && s.cfg.AddressTranslator != nil {
-		ip, port := s.cfg.translateAddressPort(host.ConnectAddress(), host.port, s.logger)
+		untranslated := host.ConnectAddress()
+		ip, port := s.cfg.translateAddressPort(untranslated, host.port, s.logger)
 		if !validIpAddr(ip) {
-			return nil, fmt.Errorf("invalid host address (before translation: %v:%v, after translation: %v:%v)", host.ConnectAddress(), host.port, ip.String(), port)
+			return nil, fmt.Errorf("invalid host address (before translation: %v:%v, after translation: %v:%v)", untranslated, host.port, ip.String(), port)
 		}
+		host.untranslatedAddress = untranslated
+		host.translator = s.cfg.AddressTranslator
 		host.connectAddress = ip
 		host.port = port
 	}

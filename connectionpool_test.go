@@ -204,7 +204,7 @@ func TestHostConnPoolConnectRetries(t *testing.T) {
 
 			dialer.failures.Store(tt.failures)
 			dialer.attempts.Store(0)
-			_, err = pool.connect()
+			_, err = pool.connect(nil)
 
 			assert.Equal(t, tt.wantAttempts, dialer.attempts.Load(), "connection attempts")
 			policy.mu.Lock()

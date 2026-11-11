@@ -236,7 +236,7 @@ func (c *controlConn) tryProtocolVersionsForHost(host *HostInfo, handler ConnErr
 	for proto := highestProtocolVersionSupported; proto >= lowestProtocolVersionSupported; proto-- {
 		connCfg.ProtoVersion = proto
 
-		conn, err := c.session.dial(c.session.ctx, host, &connCfg, handler)
+		conn, err := c.session.dial(c.session.ctx, host, &connCfg, handler, nil)
 		if conn != nil {
 			conn.Close()
 		}
@@ -280,7 +280,7 @@ func (c *controlConn) connect(hosts []*HostInfo, sessionInit bool) error {
 	var conn *Conn
 	var err error
 	for _, host := range hosts {
-		conn, err = c.session.dial(c.session.ctx, host, &cfg, c)
+		conn, err = c.session.dial(c.session.ctx, host, &cfg, c, nil)
 		if err != nil {
 			c.session.logger.Info("Control connection failed to establish a connection to host.",
 				NewLogFieldIP("host_addr", host.ConnectAddress()),
@@ -483,7 +483,7 @@ func (c *controlConn) attemptReconnectToAnyOfHosts(hosts []*HostInfo) (*Conn, er
 	var conn *Conn
 	var err error
 	for _, host := range hosts {
-		conn, err = c.session.connect(c.session.ctx, host, c)
+		conn, err = c.session.connect(c.session.ctx, host, c, nil)
 		if err != nil {
 			c.session.logger.Info("During reconnection, control connection failed to establish a connection to host.",
 				NewLogFieldIP("host_addr", host.ConnectAddress()),

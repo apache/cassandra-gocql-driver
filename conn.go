@@ -197,6 +197,9 @@ type Conn struct {
 	// supported holds the options the server sent in its SUPPORTED response
 	// during the handshake. It is not modified after the handshake.
 	supported map[string][]string
+	// target is the slot the connection was established for, if a
+	// TargetedHostDialer targeted it.
+	target *DialTarget
 
 	session *Session
 
@@ -210,19 +213,20 @@ type Conn struct {
 }
 
 // connect establishes a connection to a Cassandra node using session's connection config.
-func (s *Session) connect(ctx context.Context, host *HostInfo, errorHandler ConnErrorHandler) (*Conn, error) {
-	return s.dial(ctx, host, s.connCfg, errorHandler)
+// A non-nil target asks the configured TargetedHostDialer for a connection in that slot.
+func (s *Session) connect(ctx context.Context, host *HostInfo, errorHandler ConnErrorHandler, target *DialTarget) (*Conn, error) {
+	return s.dial(ctx, host, s.connCfg, errorHandler, target)
 }
 
 // dial establishes a connection to a Cassandra node and notifies the session's connectObserver.
-func (s *Session) dial(ctx context.Context, host *HostInfo, connConfig *ConnConfig, errorHandler ConnErrorHandler) (*Conn, error) {
+func (s *Session) dial(ctx context.Context, host *HostInfo, connConfig *ConnConfig, errorHandler ConnErrorHandler, target *DialTarget) (*Conn, error) {
 	var obs ObservedConnect
 	if s.connectObserver != nil {
 		obs.Host = host
 		obs.Start = time.Now()
 	}
 
-	conn, err := s.dialWithoutObserver(ctx, host, connConfig, errorHandler)
+	conn, err := s.dialWithoutObserver(ctx, host, connConfig, errorHandler, target)
 
 	if s.connectObserver != nil {
 		obs.End = time.Now()
@@ -236,10 +240,23 @@ func (s *Session) dial(ctx context.Context, host *HostInfo, connConfig *ConnConf
 // dialWithoutObserver establishes connection to a Cassandra node.
 //
 // dialWithoutObserver does not notify the connection observer, so you most probably want to call dial() instead.
-func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *ConnConfig, errorHandler ConnErrorHandler) (*Conn, error) {
-	dialedHost, err := cfg.HostDialer.DialHost(ctx, host)
+func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *ConnConfig, errorHandler ConnErrorHandler, target *DialTarget) (*Conn, error) {
+	var (
+		dialedHost *DialedHost
+		err        error
+	)
+	targetedDialer, ok := cfg.HostDialer.(TargetedHostDialer)
+	if target != nil && ok {
+		dialedHost, err = targetedDialer.DialHostTarget(ctx, host, *target)
+	} else {
+		target = nil
+		dialedHost, err = cfg.HostDialer.DialHost(ctx, host)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if target != nil && !dialedHost.Targeted {
+		target = nil
 	}
 
 	writeTimeout := cfg.Timeout
@@ -284,11 +301,15 @@ func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *
 		streamObserver: s.streamObserver,
 		writeTimeout:   writeTimeout,
 		requestTimeout: cfg.ConnectTimeout,
+		target:         target,
 	}
 
 	if err := c.init(ctx, dialedHost); err != nil {
 		cancel()
 		c.Close()
+		if target != nil {
+			return nil, &targetedHandshakeError{err: err}
+		}
 		return nil, err
 	}
 

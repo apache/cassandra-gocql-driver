@@ -51,6 +51,53 @@ type DialedHost struct {
 	// DisableCoalesce disables write coalescing for the Conn.
 	// If true, the effect is the same as if WriteCoalesceWaitTime was configured to 0.
 	DisableCoalesce bool
+
+	// Targeted reports that a TargetedHostDialer established the connection in
+	// a way that should make it land in the slot it was asked for. When a
+	// targeted connection lands in a different slot, the pool assumes that
+	// targeting does not work for the host, for example because NAT rewrites
+	// the connection's source port, and does not target the host for the next
+	// 5 minutes. It does the same when a targeted connection fails its CQL
+	// handshake, and then connects again untargeted.
+	Targeted bool
+}
+
+// DialTarget identifies the slot of a host's HostLayout that the pool wants a
+// new connection to land in.
+type DialTarget struct {
+	// Slot is the slot the connection should land in, 0 <= Slot < Slots.
+	Slot int
+	// Slots is the number of slots of the host's layout.
+	Slots int
+	// Supported holds the SUPPORTED options of the newest connection to the
+	// host that fits its layout. It must not be modified.
+	Supported map[string][]string
+}
+
+// targetedHandshakeError is returned for a connection that a TargetedHostDialer
+// established for a slot and that then failed its CQL handshake.
+type targetedHandshakeError struct {
+	err error
+}
+
+func (e *targetedHandshakeError) Error() string {
+	return "gocql: handshake of a connection targeted at a slot failed: " + e.err.Error()
+}
+
+func (e *targetedHandshakeError) Unwrap() error {
+	return e.err
+}
+
+// TargetedHostDialer is a HostDialer that can direct a new connection to a
+// slot of the host's HostLayout. The pool uses DialHostTarget to fill the slots
+// of hosts whose layout has more than one slot, and DialHost otherwise.
+//
+// DialHostTarget may fall back to establishing a connection the way DialHost
+// does, when it cannot target the slot; it must then leave DialedHost.Targeted
+// false.
+type TargetedHostDialer interface {
+	HostDialer
+	DialHostTarget(ctx context.Context, host *HostInfo, target DialTarget) (*DialedHost, error)
 }
 
 // defaultHostDialer dials host in a default way.
