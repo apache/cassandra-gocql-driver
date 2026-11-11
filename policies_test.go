@@ -37,6 +37,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -1148,4 +1150,45 @@ func TestHostPolicy_TokenAware_TopologyChangeUpdatesAllKeyspaces(t *testing.T) {
 			t.Error("other keyspace still has removed host in replica map - STALE after topology change!")
 		}
 	})
+}
+
+func TestHostPolicy_TokenAware_SelectedHostsCarryRoutingToken(t *testing.T) {
+	wantToken := murmur3Partitioner{}.Hash([]byte("routing-key"))
+
+	tests := []struct {
+		name          string
+		opts          []func(*tokenAwareHostPolicy)
+		wantWithToken int
+	}{
+		{name: "local replicas", wantWithToken: 3},
+		{name: "local and remote replicas", opts: []func(*tokenAwareHostPolicy){NonLocalReplicasFallback()}, wantWithToken: 6},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy, qry := newBenchTokenAwarePolicy(t, tt.opts...)
+
+			var picked []SelectedHost
+			next := policy.Pick(qry)
+			for host := next(); host != nil; host = next() {
+				picked = append(picked, host)
+			}
+			assert.Len(t, picked, 6)
+
+			seen := make(map[*HostInfo]bool)
+			for i, host := range picked {
+				// Hosts returned early must stay valid after later ones were returned.
+				assert.False(t, seen[host.Info()], "host %s returned twice", host.Info().HostID())
+				seen[host.Info()] = true
+
+				replica, ok := host.(*tokenSelectedHost)
+				if i < tt.wantWithToken {
+					if assert.True(t, ok, "replica %d has no routing token", i) {
+						assert.Equal(t, wantToken, replica.iter.token)
+					}
+				} else {
+					assert.False(t, ok, "fallback host %d has a routing token", i)
+				}
+			}
+		})
+	}
 }

@@ -748,6 +748,7 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	it := &tokenAwareHostIter{
 		policy:   t,
 		qry:      qry,
+		token:    token,
 		replicas: replicas,
 	}
 	if tierer, ok := t.fallback.(HostTierer); ok {
@@ -762,21 +763,33 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	return it.next
 }
 
+// tokenSelectedHost is a replica chosen for a request's routing token. The
+// token lets connection selection route the request within the host.
+type tokenSelectedHost struct {
+	host *HostInfo
+	iter *tokenAwareHostIter
+}
+
+func (h *tokenSelectedHost) Info() *HostInfo { return h.host }
+func (h *tokenSelectedHost) Mark(error)      {}
+
 // tokenAwareHostIter yields the local replicas of a token, then (with
 // NonLocalReplicasFallback) the remote replicas by tier, then the hosts of the
 // fallback policy that were not yet returned. Iteration state lives in this one
-// allocation, and selectedBuf records the first replicas returned, so the
-// common case of using the first replica allocates nothing more.
+// allocation, and the SelectedHost values returned for the first replicas point
+// into selectedBuf, so the common case of using the first replica allocates
+// nothing more. Pointers returned earlier stay valid when selected grows.
 type tokenAwareHostIter struct {
 	policy   *tokenAwareHostPolicy
 	qry      ExecutableStatement
+	token    token
 	replicas []*HostInfo
 	tierer   HostTierer
 	remote   [][]*HostInfo
 	i, j, k  int
 
-	selected    []*HostInfo
-	selectedBuf [3]*HostInfo
+	selected    []tokenSelectedHost
+	selectedBuf [3]tokenSelectedHost
 
 	// fallback and used are only needed once all replicas have been tried.
 	fallback NextHost
@@ -831,8 +844,8 @@ func (it *tokenAwareHostIter) next() SelectedHost {
 	if it.fallback == nil {
 		it.fallback = t.fallback.Pick(it.qry)
 		it.used = make(map[*HostInfo]bool, len(it.selected))
-		for _, h := range it.selected {
-			it.used[h] = true
+		for i := range it.selected {
+			it.used[it.selected[i].host] = true
 		}
 	}
 
@@ -848,8 +861,8 @@ func (it *tokenAwareHostIter) next() SelectedHost {
 }
 
 func (it *tokenAwareHostIter) selectReplica(h *HostInfo) SelectedHost {
-	it.selected = append(it.selected, h)
-	return (*selectedHost)(h)
+	it.selected = append(it.selected, tokenSelectedHost{host: h, iter: it})
+	return &it.selected[len(it.selected)-1]
 }
 
 // Always require metadata for token-aware host selection.

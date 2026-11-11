@@ -29,8 +29,8 @@ import (
 
 // newBenchTokenAwarePolicy returns a token-aware policy over six Murmur3 hosts
 // in two datacenters, with a keyspace replicated three times in each.
-func newBenchTokenAwarePolicy(b *testing.B, opts ...func(*tokenAwareHostPolicy)) (HostSelectionPolicy, *internalQuery) {
-	b.Helper()
+func newBenchTokenAwarePolicy(tb testing.TB, opts ...func(*tokenAwareHostPolicy)) (HostSelectionPolicy, *internalQuery) {
+	tb.Helper()
 	const keyspace = "bench"
 
 	policy := TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local"), opts...)
