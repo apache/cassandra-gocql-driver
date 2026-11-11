@@ -30,6 +30,7 @@ package gocql
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -236,4 +237,30 @@ func TestExponentialReconnectionPolicyWaitsAsDocumented(t *testing.T) {
 		assert.InDelta(t, float64(interval), float64(policy.GetInterval(retries)), float64(time.Second/2),
 			"wait after %d retries", retries)
 	}
+}
+
+// closeErrConnReader fails to close, so closing its Conn reports the error to
+// the Conn's error handler.
+type closeErrConnReader struct{ net.Conn }
+
+func (closeErrConnReader) Close() error              { return errors.New("close failed") }
+func (closeErrConnReader) SetTimeout(time.Duration)  {}
+func (closeErrConnReader) GetTimeout() time.Duration { return 0 }
+
+func TestHostConnPoolAddConnToClosedPool(t *testing.T) {
+	pool := &hostConnPool{host: &HostInfo{}, size: 1, logger: nopLoggerSingleton}
+	pool.Close()
+	conn := &Conn{r: closeErrConnReader{}, errorHandler: pool, cancel: func() {}}
+
+	added := make(chan struct{})
+	go func() {
+		pool.addConn(conn)
+		close(added)
+	}()
+	select {
+	case <-added:
+	case <-time.After(10 * time.Second):
+		t.Fatal("adding a connection to a closed pool deadlocked")
+	}
+	assert.Empty(t, pool.conns, "a closed pool holds no connections")
 }
