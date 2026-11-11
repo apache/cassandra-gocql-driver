@@ -280,11 +280,7 @@ func emptyPool(t *testing.T, pool *hostConnPool) {
 
 // waitForFill waits until no fill of pool is running.
 func waitForFill(t *testing.T, pool *hostConnPool) {
-	require.Eventually(t, func() bool {
-		pool.mu.RLock()
-		defer pool.mu.RUnlock()
-		return !pool.filling
-	}, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return !pool.filling.Load() }, 5*time.Second, time.Millisecond)
 }
 
 func TestHostConnPoolMarksHostDownWhenItCannotReconnect(t *testing.T) {
@@ -484,4 +480,48 @@ func TestPolicyConnPoolOnlyThePoolOfAHostChangesIt(t *testing.T) {
 	assert.True(t, p.removePool(successor))
 	assert.Empty(t, p.hostConnPools)
 	assert.False(t, p.markHostUp(successor))
+}
+
+func TestHostConnPoolPickDoesNotStartFillWhileFilling(t *testing.T) {
+	pool := newBenchHostConnPool(newBenchConns(1))
+	pool.size = 2
+	pool.filling.Store(true)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if pool.Pick() == nil {
+			t.Fatal("no connection picked")
+		}
+	})
+	assert.Zero(t, allocs, "Pick must not start a fill goroutine while a fill is running")
+}
+
+func TestHostConnPoolRefillsConnectionLostWhileFillStops(t *testing.T) {
+	srv := NewTestServer(t, defaultProto, context.Background())
+	defer srv.Stop()
+
+	cluster := testCluster(defaultProto, srv.Address)
+	cluster.NumConns = 2
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer session.Close()
+
+	pool, ok := session.pool.getPool(session.ring.allHosts()[0])
+	require.True(t, ok)
+	require.Eventually(t, func() bool { return pool.Size() == 2 }, 5*time.Second, time.Millisecond)
+	waitForFill(t, pool)
+
+	// A connection is lost while a fill is stopping, so its refill request
+	// finds the fill still running.
+	pool.mu.RLock()
+	lost := pool.conns[0]
+	pool.mu.RUnlock()
+	var once sync.Once
+	pool.testFillingStoppedHook = func() {
+		once.Do(func() { lost.closeWithError(errors.New("connection lost")) })
+	}
+	pool.filling.Store(true)
+	pool.fillingStopped(nil)
+
+	assert.Eventually(t, func() bool { return pool.Size() == 2 }, 5*time.Second, time.Millisecond,
+		"the lost connection is replaced: %s", pool)
 }
