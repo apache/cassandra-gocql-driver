@@ -358,7 +358,8 @@ func (pool *hostConnPool) Pick() *Conn {
 		}
 	}
 
-	pos := int(atomic.AddUint32(&pool.pos, 1) - 1)
+	// Reduce in uint32: on 32-bit platforms the counter overflows int.
+	start := int(atomic.AddUint32(&pool.pos, 1) % uint32(size))
 
 	var (
 		leastBusyConn    *Conn
@@ -367,7 +368,7 @@ func (pool *hostConnPool) Pick() *Conn {
 
 	// find the conn which has the most available streams, this is racy
 	for i := 0; i < size; i++ {
-		conn := pool.conns[(pos+i)%size]
+		conn := pool.conns[(start+i)%size]
 		if streams := conn.AvailableStreams(); streams > streamsAvailable {
 			leastBusyConn = conn
 			streamsAvailable = streams

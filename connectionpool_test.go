@@ -30,6 +30,10 @@ package gocql
 import (
 	"crypto/tls"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
 )
 
 func TestSetupTLSConfig(t *testing.T) {
@@ -105,5 +109,20 @@ func TestSetupTLSConfig(t *testing.T) {
 					test.expectedInsecureSkipVerify)
 			}
 		})
+	}
+}
+
+func TestHostConnPoolPickAcrossRoundRobinCounterOverflow(t *testing.T) {
+	conns := []*Conn{
+		{streams: streams.New(protoVersion4)},
+		{streams: streams.New(protoVersion4)},
+		{streams: streams.New(protoVersion4)},
+	}
+	pool := &hostConnPool{host: &HostInfo{}, size: len(conns), conns: conns}
+	for _, pos := range []uint32{1<<31 - 2, 1<<32 - 2} {
+		pool.pos = pos
+		for i := 0; i < 4; i++ {
+			assert.NotNil(t, pool.Pick(), "pick with the round-robin counter at %d", pool.pos)
+		}
 	}
 }

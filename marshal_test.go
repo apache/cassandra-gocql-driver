@@ -34,6 +34,7 @@ import (
 	"math/big"
 	"net"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -203,7 +204,7 @@ var marshalTests = []struct {
 	{
 		bigIntLikeTypeInfo{typ: TypeBigInt},
 		[]byte("\x01\x02\x03\x04\x05\x06\x07\x08"),
-		72623859790382856,
+		wideInt(72623859790382856),
 		nil,
 		nil,
 	},
@@ -1347,6 +1348,16 @@ func decimalize(s string) *inf.Dec {
 	return i
 }
 
+// wideInt returns v as an int where int holds 64 bits, which is the type an
+// untyped constant has in the tables of these tests. Where int is narrower
+// such a constant does not compile, and wideInt returns v as an int64.
+func wideInt(v int64) interface{} {
+	if strconv.IntSize < 64 {
+		return v
+	}
+	return int(v)
+}
+
 func bigintize(s string) *big.Int {
 	i, _ := new(big.Int).SetString(s, 10)
 	return i
@@ -1450,7 +1461,7 @@ func TestMarshalVarint(t *testing.T) {
 			Unmarshaled: big.NewInt(int64(math.MinInt32) - 1),
 		},
 		{
-			Value:       math.MinInt64,
+			Value:       wideInt(math.MinInt64),
 			Marshaled:   []byte("\x80\x00\x00\x00\x00\x00\x00\x00"),
 			Unmarshaled: big.NewInt(math.MinInt64),
 		},
@@ -2658,7 +2669,7 @@ func bytesWithLength(data ...[]byte) []byte {
 	for i := range data {
 		totalLen += len(data[i])
 	}
-	if totalLen > math.MaxUint32 {
+	if uint64(totalLen) > math.MaxUint32 {
 		panic("total length overflows")
 	}
 	ret := make([]byte, totalLen+4)
