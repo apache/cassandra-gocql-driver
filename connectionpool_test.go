@@ -39,8 +39,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
 )
 
 func TestSetupTLSConfig(t *testing.T) {
@@ -120,16 +118,11 @@ func TestSetupTLSConfig(t *testing.T) {
 }
 
 func TestHostConnPoolPickAcrossRoundRobinCounterOverflow(t *testing.T) {
-	conns := []*Conn{
-		{streams: streams.New(protoVersion4)},
-		{streams: streams.New(protoVersion4)},
-		{streams: streams.New(protoVersion4)},
-	}
-	pool := &hostConnPool{host: &HostInfo{}, size: len(conns), conns: conns}
+	pool := newBenchHostConnPool(newBenchConns(3))
 	for _, pos := range []uint32{1<<31 - 2, 1<<32 - 2} {
 		pool.pos = pos
 		for i := 0; i < 4; i++ {
-			assert.NotNil(t, pool.Pick(), "pick with the round-robin counter at %d", pool.pos)
+			assert.NotNil(t, benchPick(pool), "pick with the round-robin counter at %d", pool.pos)
 		}
 	}
 }
@@ -219,10 +212,10 @@ func TestHostConnPoolConnectRetries(t *testing.T) {
 			policy.mu.Unlock()
 			if tt.wantErr {
 				assert.Error(t, err)
-				assert.Empty(t, pool.conns)
+				assert.Empty(t, pool.state.Load().conns)
 			} else {
 				assert.NoError(t, err)
-				assert.Len(t, pool.conns, 1)
+				assert.Len(t, pool.state.Load().conns, 1)
 			}
 		})
 	}
@@ -248,7 +241,7 @@ func (closeErrConnReader) SetTimeout(time.Duration)  {}
 func (closeErrConnReader) GetTimeout() time.Duration { return 0 }
 
 func TestHostConnPoolAddConnToClosedPool(t *testing.T) {
-	pool := &hostConnPool{host: &HostInfo{}, size: 1, logger: nopLoggerSingleton}
+	pool := newBenchHostConnPool(nil)
 	pool.Close()
 	conn := &Conn{r: closeErrConnReader{}, errorHandler: pool, cancel: func() {}}
 
@@ -262,15 +255,15 @@ func TestHostConnPoolAddConnToClosedPool(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("adding a connection to a closed pool deadlocked")
 	}
-	assert.Empty(t, pool.conns, "a closed pool holds no connections")
+	assert.Empty(t, pool.state.Load().conns, "a closed pool holds no connections")
 }
 
 // emptyPool removes the connections of pool and closes them, without the pool
 // refilling itself.
 func emptyPool(t *testing.T, pool *hostConnPool) {
 	pool.mu.Lock()
-	conns := pool.conns
-	pool.conns = nil
+	conns := pool.state.Load().conns
+	pool.state.Store(&hostPoolState{})
 	pool.mu.Unlock()
 	require.NotEmpty(t, conns)
 	for _, conn := range conns {
@@ -464,8 +457,10 @@ func TestHostConnPoolRemovedWhileReconnectingConnects(t *testing.T) {
 
 func TestPolicyConnPoolOnlyThePoolOfAHostChangesIt(t *testing.T) {
 	host := &HostInfo{hostId: "host", state: NodeDown}
-	stale := &hostConnPool{host: host, closed: true}
+	stale := &hostConnPool{host: host}
+	stale.state.Store(&hostPoolState{closed: true})
 	successor := &hostConnPool{host: host}
+	successor.state.Store(&hostPoolState{})
 	p := &policyConnPool{hostConnPools: map[string]*hostConnPool{"host": successor}}
 
 	assert.False(t, p.isCurrent(stale))
@@ -512,9 +507,7 @@ func TestHostConnPoolRefillsConnectionLostWhileFillStops(t *testing.T) {
 
 	// A connection is lost while a fill is stopping, so its refill request
 	// finds the fill still running.
-	pool.mu.RLock()
-	lost := pool.conns[0]
-	pool.mu.RUnlock()
+	lost := pool.state.Load().conns[0]
 	var once sync.Once
 	pool.testFillingStoppedHook = func() {
 		once.Do(func() { lost.closeWithError(errors.New("connection lost")) })

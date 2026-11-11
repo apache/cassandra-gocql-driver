@@ -280,17 +280,18 @@ func (p *policyConnPool) removePool(pool *hostConnPool) bool {
 }
 
 // hostConnPool is a connection pool for a single host.
-// Connection selection is based on a provided ConnSelectionPolicy
 type hostConnPool struct {
 	session  *Session
 	host     *HostInfo
 	port     int
 	size     int
 	keyspace string
-	// protection for conns, closed
-	mu     sync.RWMutex
-	conns  []*Conn
-	closed bool
+
+	// mu serializes changes to state; readers load state without locking.
+	// Connections must not be closed while mu is held: closing a connection can
+	// call HandleError, which takes mu.
+	mu    sync.Mutex
+	state atomic.Pointer[hostPoolState]
 	// filling is set by the single goroutine allowed to fill the pool and
 	// cleared by fillingStopped.
 	filling atomic.Bool
@@ -303,11 +304,17 @@ type hostConnPool struct {
 	testFillingStoppedHook func()
 }
 
+// hostPoolState is an immutable snapshot of a pool's connections. Every change
+// publishes a new snapshot, so picking a connection takes no lock.
+type hostPoolState struct {
+	conns  []*Conn
+	closed bool
+}
+
 func (h *hostConnPool) String() string {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	st := h.state.Load()
 	return fmt.Sprintf("[filling=%v closed=%v conns=%v size=%v host=%v]",
-		h.filling.Load(), h.closed, len(h.conns), h.size, h.host)
+		h.filling.Load(), st.closed, len(st.conns), h.size, h.host)
 }
 
 func newHostConnPool(session *Session, host *HostInfo, port, size int,
@@ -319,10 +326,9 @@ func newHostConnPool(session *Session, host *HostInfo, port, size int,
 		port:     port,
 		size:     size,
 		keyspace: keyspace,
-		conns:    make([]*Conn, 0, size),
-		closed:   false,
 		logger:   session.logger,
 	}
+	pool.state.Store(&hostPoolState{})
 
 	// the pool is not filled or connected
 	return pool
@@ -330,14 +336,12 @@ func newHostConnPool(session *Session, host *HostInfo, port, size int,
 
 // Pick a connection from this connection pool for the given query.
 func (pool *hostConnPool) Pick() *Conn {
-	pool.mu.RLock()
-	defer pool.mu.RUnlock()
-
-	if pool.closed {
+	st := pool.state.Load()
+	if st.closed {
 		return nil
 	}
 
-	size := len(pool.conns)
+	size := len(st.conns)
 	if size < pool.size {
 		pool.requestFill()
 
@@ -356,7 +360,7 @@ func (pool *hostConnPool) Pick() *Conn {
 
 	// find the conn which has the most available streams, this is racy
 	for i := 0; i < size; i++ {
-		conn := pool.conns[(start+i)%size]
+		conn := st.conns[(start+i)%size]
 		if streams := conn.AvailableStreams(); streams > streamsAvailable {
 			leastBusyConn = conn
 			streamsAvailable = streams
@@ -368,31 +372,21 @@ func (pool *hostConnPool) Pick() *Conn {
 
 // Size returns the number of connections currently active in the pool
 func (pool *hostConnPool) Size() int {
-	pool.mu.RLock()
-	defer pool.mu.RUnlock()
-
-	return len(pool.conns)
+	return len(pool.state.Load().conns)
 }
 
 // Close the connection pool
 func (pool *hostConnPool) Close() {
 	pool.mu.Lock()
-
-	if pool.closed {
+	st := pool.state.Load()
+	if st.closed {
 		pool.mu.Unlock()
 		return
 	}
-	pool.closed = true
-
-	// empty the pool
-	conns := pool.conns
-	pool.conns = nil
-
+	pool.state.Store(&hostPoolState{closed: true})
 	pool.mu.Unlock()
 
-	// Close the connections without holding pool.mu: closing a connection can
-	// call HandleError, which takes it.
-	for _, conn := range conns {
+	for _, conn := range st.conns {
 		conn.Close()
 	}
 }
@@ -419,13 +413,11 @@ func (pool *hostConnPool) requestFill() {
 // runFill must only be called by the goroutine that set pool.filling. The flag
 // is cleared by fillingStopped, or here when there is nothing to fill.
 func (pool *hostConnPool) runFill() {
-	pool.mu.RLock()
-	closed := pool.closed
-	startCount := len(pool.conns)
-	pool.mu.RUnlock()
+	st := pool.state.Load()
+	startCount := len(st.conns)
 
 	fillCount := pool.size - startCount
-	if closed || fillCount <= 0 {
+	if st.closed || fillCount <= 0 {
 		pool.filling.Store(false)
 		return
 	}
@@ -490,11 +482,10 @@ func (pool *hostConnPool) fillingStopped(err error) {
 	// refill request this fill absorbed, is then counted below, and one lost
 	// later starts a fill of its own.
 	pool.filling.Store(false)
-	pool.mu.RLock()
-	count := len(pool.conns)
-	closed := pool.closed
+	st := pool.state.Load()
+	count := len(st.conns)
+	closed := st.closed
 	host := pool.host
-	pool.mu.RUnlock()
 
 	// if we errored and the size is now zero, make sure the host is marked as down
 	// see https://github.com/apache/cassandra-gocql-driver/issues/1614
@@ -586,13 +577,15 @@ func (pool *hostConnPool) connect() (err error) {
 // addConn adds conn to the pool, or closes it if the pool is closed.
 func (pool *hostConnPool) addConn(conn *Conn) {
 	pool.mu.Lock()
-	if pool.closed {
+	st := pool.state.Load()
+	if st.closed {
 		pool.mu.Unlock()
-		// Closing conn can call HandleError, which takes pool.mu.
 		conn.Close()
 		return
 	}
-	pool.conns = append(pool.conns, conn)
+	conns := make([]*Conn, len(st.conns), len(st.conns)+1)
+	copy(conns, st.conns)
+	pool.state.Store(&hostPoolState{conns: append(conns, conn)})
 	pool.mu.Unlock()
 }
 
@@ -605,26 +598,40 @@ func (pool *hostConnPool) HandleError(conn *Conn, err error, closed bool) {
 
 	// TODO: track the number of errors per host and detect when a host is dead,
 	// then also have something which can detect when a host comes back.
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
-	if pool.closed {
-		// pool closed
+	open, removed := pool.removeConn(conn)
+	if !open {
 		return
 	}
 
 	pool.logger.Info("Pool connection error.",
 		NewLogFieldString("addr", conn.addr), NewLogFieldError("err", err))
 
-	// find the connection index
-	for i, candidate := range pool.conns {
-		if candidate == conn {
-			// remove the connection, not preserving order
-			pool.conns[i], pool.conns = pool.conns[len(pool.conns)-1], pool.conns[:len(pool.conns)-1]
-
-			// lost a connection, so fill the pool
-			pool.requestFill()
-			break
-		}
+	if removed {
+		// lost a connection, so fill the pool
+		pool.requestFill()
 	}
+}
+
+// removeConn removes conn from the pool. open reports whether the pool is open;
+// removed reports whether conn was part of it.
+func (pool *hostConnPool) removeConn(conn *Conn) (open, removed bool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+
+	st := pool.state.Load()
+	if st.closed {
+		return false, false
+	}
+
+	for i, candidate := range st.conns {
+		if candidate != conn {
+			continue
+		}
+		conns := make([]*Conn, 0, len(st.conns)-1)
+		conns = append(conns, st.conns[:i]...)
+		conns = append(conns, st.conns[i+1:]...)
+		pool.state.Store(&hostPoolState{conns: conns})
+		return true, true
+	}
+	return true, false
 }

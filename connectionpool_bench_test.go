@@ -37,11 +37,12 @@ func newBenchConns(n int) []*Conn {
 }
 
 func newBenchHostConnPool(conns []*Conn) *hostConnPool {
-	return &hostConnPool{
-		host:  &HostInfo{},
-		size:  len(conns),
-		conns: conns,
+	pool := &hostConnPool{
+		host: &HostInfo{},
+		size: len(conns),
 	}
+	pool.state.Store(&hostPoolState{conns: conns})
+	return pool
 }
 
 func benchPick(pool *hostConnPool) *Conn {
