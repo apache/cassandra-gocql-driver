@@ -171,59 +171,6 @@ func newPolicyConnPool(session *Session) *policyConnPool {
 	return pool
 }
 
-func (p *policyConnPool) SetHosts(hosts []*HostInfo) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	toRemove := make(map[string]struct{})
-	for hostID := range p.hostConnPools {
-		toRemove[hostID] = struct{}{}
-	}
-
-	pools := make(chan *hostConnPool)
-	createCount := 0
-	for _, host := range hosts {
-		if !host.IsUp() {
-			// don't create a connection pool for a down host
-			continue
-		}
-		hostID := host.HostID()
-		if _, exists := p.hostConnPools[hostID]; exists {
-			// still have this host, so don't remove it
-			delete(toRemove, hostID)
-			continue
-		}
-
-		createCount++
-		go func(host *HostInfo) {
-			// create a connection pool for the host
-			pools <- newHostConnPool(
-				p.session,
-				host,
-				p.port,
-				p.numConns,
-				p.keyspace,
-			)
-		}(host)
-	}
-
-	// add created pools
-	for createCount > 0 {
-		pool := <-pools
-		createCount--
-		if pool.Size() > 0 {
-			// add pool only if there a connections available
-			p.hostConnPools[pool.host.HostID()] = pool
-		}
-	}
-
-	for addr := range toRemove {
-		pool := p.hostConnPools[addr]
-		delete(p.hostConnPools, addr)
-		go pool.Close()
-	}
-}
-
 func (p *policyConnPool) Size() int {
 	p.mu.RLock()
 	count := 0
