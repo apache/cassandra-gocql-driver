@@ -258,6 +258,8 @@ func TestStartupTimeout(t *testing.T) {
 	// so we know CreateSession() is using the ConnectTimeout
 	cluster.Timeout = time.Second * 5
 	cluster.ConnectTimeout = 600 * time.Millisecond
+	// A single attempt, so the elapsed time measures ConnectTimeout alone
+	cluster.ReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 0}
 
 	// Create session should timeout during connect attempt
 	_, err := cluster.CreateSession()

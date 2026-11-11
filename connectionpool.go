@@ -568,7 +568,7 @@ func (pool *hostConnPool) connect() (err error) {
 	// try to connect
 	var conn *Conn
 	reconnectionPolicy := pool.session.cfg.ReconnectionPolicy
-	for i := 0; i < reconnectionPolicy.GetMaxRetries(); i++ {
+	for retries := 0; ; retries++ {
 		conn, err = pool.session.connect(pool.session.ctx, pool.host, pool)
 		if err == nil {
 			break
@@ -577,19 +577,18 @@ func (pool *hostConnPool) connect() (err error) {
 			// if the error is not a temporary error (ex: network unreachable) don't
 			//  retry
 			if !opErr.Temporary() {
-				break
+				return err
 			}
+		}
+		if retries >= reconnectionPolicy.GetMaxRetries() {
+			return err
 		}
 		pool.logger.Warning("Pool failed to connect to host. Reconnecting according to the reconnection policy.",
 			NewLogFieldIP("host", pool.host.ConnectAddress()),
 			NewLogFieldString("host_id", pool.host.HostID()),
 			NewLogFieldError("err", err),
 			NewLogFieldString("reconnectionPolicy", fmt.Sprintf("%T", reconnectionPolicy)))
-		time.Sleep(reconnectionPolicy.GetInterval(i))
-	}
-
-	if err != nil {
-		return err
+		time.Sleep(reconnectionPolicy.GetInterval(retries))
 	}
 
 	if pool.keyspace != "" {

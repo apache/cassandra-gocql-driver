@@ -28,10 +28,16 @@
 package gocql
 
 import (
+	"context"
 	"crypto/tls"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
 )
@@ -124,5 +130,110 @@ func TestHostConnPoolPickAcrossRoundRobinCounterOverflow(t *testing.T) {
 		for i := 0; i < 4; i++ {
 			assert.NotNil(t, pool.Pick(), "pick with the round-robin counter at %d", pool.pos)
 		}
+	}
+}
+
+// failingHostDialer fails the next failures dials with a temporary error.
+type failingHostDialer struct {
+	failures atomic.Int32
+	attempts atomic.Int32
+}
+
+type temporaryDialError struct{}
+
+func (temporaryDialError) Error() string   { return "temporary dial failure" }
+func (temporaryDialError) Temporary() bool { return true }
+func (temporaryDialError) Timeout() bool   { return false }
+
+func (d *failingHostDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
+	d.attempts.Add(1)
+	if d.failures.Add(-1) >= 0 {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: temporaryDialError{}}
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", host.HostnameAndPort())
+	if err != nil {
+		return nil, err
+	}
+	return &DialedHost{Conn: conn}, nil
+}
+
+type recordingReconnectionPolicy struct {
+	maxRetries int
+
+	mu      sync.Mutex
+	retries []int
+}
+
+func (p *recordingReconnectionPolicy) GetInterval(retry int) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.retries = append(p.retries, retry)
+	return time.Millisecond
+}
+
+func (p *recordingReconnectionPolicy) GetMaxRetries() int { return p.maxRetries }
+
+func TestHostConnPoolConnectRetries(t *testing.T) {
+	tests := []struct {
+		name         string
+		maxRetries   int
+		failures     int32
+		wantAttempts int32
+		wantRetries  []int
+		wantErr      bool
+	}{
+		{name: "connects without retries", maxRetries: 0, wantAttempts: 1},
+		{name: "fails without retries", maxRetries: 0, failures: 1, wantAttempts: 1, wantErr: true},
+		{name: "negative retries still attempt once", maxRetries: -1, wantAttempts: 1},
+		{name: "connects on the last retry", maxRetries: 2, failures: 2, wantAttempts: 3, wantRetries: []int{0, 1}},
+		{name: "fails after the last retry", maxRetries: 2, failures: 3, wantAttempts: 3, wantRetries: []int{0, 1}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewTestServer(t, defaultProto, context.Background())
+			defer srv.Stop()
+
+			dialer := &failingHostDialer{}
+			policy := &recordingReconnectionPolicy{maxRetries: tt.maxRetries}
+			cluster := testCluster(defaultProto, srv.Address)
+			cluster.NumConns = 1
+			cluster.HostDialer = dialer
+			cluster.ReconnectionPolicy = policy
+			session, err := cluster.CreateSession()
+			require.NoError(t, err)
+			defer session.Close()
+
+			hosts := session.ring.allHosts()
+			require.Len(t, hosts, 1)
+			pool := newHostConnPool(session, hosts[0], hosts[0].Port(), 1, "")
+			defer pool.Close()
+
+			dialer.failures.Store(tt.failures)
+			dialer.attempts.Store(0)
+			err = pool.connect()
+
+			assert.Equal(t, tt.wantAttempts, dialer.attempts.Load(), "connection attempts")
+			policy.mu.Lock()
+			assert.Equal(t, tt.wantRetries, policy.retries, "retries waited for")
+			policy.mu.Unlock()
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.Empty(t, pool.conns)
+			} else {
+				assert.NoError(t, err)
+				assert.Len(t, pool.conns, 1)
+			}
+		})
+	}
+}
+
+func TestExponentialReconnectionPolicyWaitsAsDocumented(t *testing.T) {
+	// The package documentation's example: 1+2+4+8+15 = 30s of waiting.
+	policy := &ExponentialReconnectionPolicy{MaxRetries: 5, InitialInterval: time.Second, MaxInterval: 15 * time.Second}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second}
+	for retries, interval := range want {
+		// Intervals are jittered by up to half of InitialInterval either way.
+		assert.InDelta(t, float64(interval), float64(policy.GetInterval(retries)), float64(time.Second/2),
+			"wait after %d retries", retries)
 	}
 }

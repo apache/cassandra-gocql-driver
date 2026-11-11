@@ -1063,7 +1063,12 @@ func (e *SimpleConvictionPolicy) Reset(host *HostInfo) {}
 // can be attempted after connection error. The interface allows gocql users
 // to implement their own logic to determine how to attempt reconnection.
 type ReconnectionPolicy interface {
+	// GetInterval returns how long to wait before the next retry of a failed
+	// connection attempt. currentRetry is the number of retries already made,
+	// from 0 before the first retry to GetMaxRetries()-1 before the last.
 	GetInterval(currentRetry int) time.Duration
+	// GetMaxRetries returns how many times a failed connection attempt is
+	// retried.
 	GetMaxRetries() int
 }
 
@@ -1097,7 +1102,7 @@ func (e *ExponentialReconnectionPolicy) GetInterval(currentRetry int) time.Durat
 	if max < e.InitialInterval {
 		max = math.MaxInt16 * time.Second
 	}
-	return getExponentialTime(e.InitialInterval, max, currentRetry)
+	return getExponentialTime(e.InitialInterval, max, currentRetry+1)
 }
 
 func (e *ExponentialReconnectionPolicy) GetMaxRetries() int {
