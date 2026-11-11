@@ -194,6 +194,9 @@ type Conn struct {
 	currentKeyspace string
 	host            *HostInfo
 	isSchemaV2      bool
+	// supported holds the options the server sent in its SUPPORTED response
+	// during the handshake. It is not modified after the handshake.
+	supported map[string][]string
 
 	session *Session
 
@@ -452,6 +455,7 @@ func (s *startupCoordinator) options(ctx context.Context, startupCompleted *atom
 
 	switch frame := frame.(type) {
 	case *supportedFrame:
+		s.conn.supported = frame.supported
 		return s.startup(ctx, frame.supported, startupCompleted)
 	case error:
 		return frame
