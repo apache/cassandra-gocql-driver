@@ -199,12 +199,12 @@ func TestHostConnPoolConnectRetries(t *testing.T) {
 
 			hosts := session.ring.allHosts()
 			require.Len(t, hosts, 1)
-			pool := newHostConnPool(session, hosts[0], hosts[0].Port(), 1, "")
+			pool := newHostConnPool(session, hosts[0], hosts[0].Port(), 1, "", SingleSlotConnPolicy())
 			defer pool.Close()
 
 			dialer.failures.Store(tt.failures)
 			dialer.attempts.Store(0)
-			err = pool.connect()
+			_, err = pool.connect()
 
 			assert.Equal(t, tt.wantAttempts, dialer.attempts.Load(), "connection attempts")
 			policy.mu.Lock()
@@ -212,10 +212,10 @@ func TestHostConnPoolConnectRetries(t *testing.T) {
 			policy.mu.Unlock()
 			if tt.wantErr {
 				assert.Error(t, err)
-				assert.Empty(t, pool.state.Load().conns)
+				assert.Empty(t, pool.state.Load().all)
 			} else {
 				assert.NoError(t, err)
-				assert.Len(t, pool.state.Load().conns, 1)
+				assert.Len(t, pool.state.Load().all, 1)
 			}
 		})
 	}
@@ -255,15 +255,20 @@ func TestHostConnPoolAddConnToClosedPool(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("adding a connection to a closed pool deadlocked")
 	}
-	assert.Empty(t, pool.state.Load().conns, "a closed pool holds no connections")
+	assert.Empty(t, pool.state.Load().all, "a closed pool holds no connections")
 }
 
 // emptyPool removes the connections of pool and closes them, without the pool
 // refilling itself.
 func emptyPool(t *testing.T, pool *hostConnPool) {
 	pool.mu.Lock()
-	conns := pool.state.Load().conns
-	pool.state.Store(&hostPoolState{})
+	st := pool.state.Load()
+	conns := append(st.edit().allConns(), st.edit().allSpares()...)
+	e := st.edit()
+	for _, conn := range conns {
+		e.remove(conn)
+	}
+	pool.state.Store(e.state())
 	pool.mu.Unlock()
 	require.NotEmpty(t, conns)
 	for _, conn := range conns {
@@ -314,6 +319,8 @@ type gatedHostDialer struct {
 	blocked atomic.Pointer[HostInfo]
 	entered chan struct{}
 	release chan error
+	// released is the last connection dialed after a release.
+	released atomic.Pointer[net.Conn]
 }
 
 func (d *gatedHostDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
@@ -331,6 +338,12 @@ func (d *gatedHostDialer) DialHost(ctx context.Context, host *HostInfo) (*Dialed
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", d.addr)
+		if err != nil {
+			return nil, err
+		}
+		d.released.Store(&conn)
+		return &DialedHost{Conn: conn}, nil
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", d.addr)
 	if err != nil {
@@ -455,6 +468,20 @@ func TestHostConnPoolRemovedWhileReconnectingConnects(t *testing.T) {
 	assert.False(t, ok, "pool of the host marked down")
 }
 
+// A connection established after its pool was closed must be closed.
+func TestHostConnPoolClosesConnectionDialedAfterClose(t *testing.T) {
+	f := startHeldFill(t)
+
+	f.pool.Close()
+	f.dialer.release <- nil
+	<-f.done
+
+	conn := f.dialer.released.Load()
+	require.NotNil(t, conn)
+	_, err := (*conn).Read(make([]byte, 1))
+	assert.ErrorIs(t, err, net.ErrClosed, "connection dialed after the pool closed")
+}
+
 func TestPolicyConnPoolOnlyThePoolOfAHostChangesIt(t *testing.T) {
 	host := &HostInfo{hostId: "host", state: NodeDown}
 	stale := &hostConnPool{host: host}
@@ -479,11 +506,13 @@ func TestPolicyConnPoolOnlyThePoolOfAHostChangesIt(t *testing.T) {
 
 func TestHostConnPoolPickDoesNotStartFillWhileFilling(t *testing.T) {
 	pool := newBenchHostConnPool(newBenchConns(1))
-	pool.size = 2
+	st := *pool.state.Load()
+	st.want = 2
+	pool.state.Store(&st)
 	pool.filling.Store(true)
 
 	allocs := testing.AllocsPerRun(100, func() {
-		if pool.Pick() == nil {
+		if benchPick(pool) == nil {
 			t.Fatal("no connection picked")
 		}
 	})
@@ -507,7 +536,7 @@ func TestHostConnPoolRefillsConnectionLostWhileFillStops(t *testing.T) {
 
 	// A connection is lost while a fill is stopping, so its refill request
 	// finds the fill still running.
-	lost := pool.state.Load().conns[0]
+	lost := pool.state.Load().all[0]
 	var once sync.Once
 	pool.testFillingStoppedHook = func() {
 		once.Do(func() { lost.closeWithError(errors.New("connection lost")) })

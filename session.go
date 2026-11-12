@@ -153,6 +153,9 @@ func NewSession(cfg ClusterConfig) (*Session, error) {
 	if cfg.PoolConfig.HostSelectionPolicy == nil {
 		cfg.PoolConfig.HostSelectionPolicy = RoundRobinHostPolicy()
 	}
+	if cfg.PoolConfig.ConnSelectionPolicy == nil {
+		cfg.PoolConfig.ConnSelectionPolicy = SingleSlotConnPolicy()
+	}
 
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -678,7 +681,7 @@ func (s *Session) getConn() *Conn {
 		pool, ok := s.pool.getPool(host)
 		if !ok {
 			continue
-		} else if conn := pool.Pick(); conn != nil {
+		} else if conn := pool.pickAny(); conn != nil {
 			return conn
 		}
 	}

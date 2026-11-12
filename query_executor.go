@@ -384,7 +384,7 @@ func (q *queryExecutor) do(ctx context.Context, qry internalRequest, hostIter Ne
 			continue
 		}
 
-		conn := pool.Pick()
+		conn := pool.Pick(selectedHost, qry)
 		if conn == nil {
 			selectedHost = hostIter()
 			continue
