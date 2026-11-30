@@ -23,7 +23,6 @@ package gocql
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -363,28 +362,31 @@ func newByteMetricsConn(t *testing.T, proto byte, compressor Compressor) (*Conn,
 		},
 		version: proto, compressor: compressor, streams: streams.New(int(proto)),
 		calls: make(map[int]*callReq), ctx: ctx, cancel: cancel,
-		session: &Session{types: GlobalTypes}, requestTimeout: time.Second, host: &HostInfo{},
+		session: &Session{
+			types: GlobalTypes,
+			cfg:   ClusterConfig{WriteCoalesceWaitTime: time.Microsecond * 200},
+		},
+		requestTimeout: time.Second, host: &HostInfo{},
 		logger: &defaultLogger{}, errorHandler: connErrorHandlerFn(func(*Conn, error, bool) {}),
+		writeTimeout: time.Millisecond * 200,
 	}
+	c.maybeSwitchToSegments(&DialedHost{Conn: client})
 	return c, server
 }
 
-// readByteMetricsRequest reads one request as the server, returning its header
-// and decompressed body.
-func readByteMetricsRequest(r io.Reader, proto byte, compressor Compressor) (frameHeader, []byte, error) {
+// newByteMetricsServerReader returns the reader the server reads requests from.
+// For v5 the client may batch several frames into one segment, so the reader
+// must keep the remaining frames of a segment buffered across requests.
+func newByteMetricsServerReader(server net.Conn, proto byte, compressor Compressor) io.Reader {
 	if proto == protoVersion5 {
-		var payload []byte
-		var err error
-		if compressor != nil {
-			payload, _, err = readCompressedSegment(r, compressor)
-		} else {
-			payload, _, err = readUncompressedSegment(r)
-		}
-		if err != nil {
-			return frameHeader{}, nil, err
-		}
-		r = bytes.NewReader(payload)
+		return newSegmentReader(&connReader{conn: server, r: bufio.NewReader(server)}, newSegmentCodec(compressor))
 	}
+	return server
+}
+
+// readByteMetricsRequest reads one request as the server, returning its header
+// and decompressed body. For v5, r must come from newByteMetricsServerReader.
+func readByteMetricsRequest(r io.Reader, proto byte, compressor Compressor) (frameHeader, []byte, error) {
 	head, err := readHeader(r, make([]byte, frameHeadSize))
 	if err != nil {
 		return frameHeader{}, nil, err
@@ -431,22 +433,24 @@ func TestByteMetricsExec(t *testing.T) {
 			}
 			serverResult := make(chan result, 1)
 			go func() {
-				head, body, err := readByteMetricsRequest(server, tc.proto, tc.compressor)
+				requests := newByteMetricsServerReader(server, tc.proto, tc.compressor)
+				head, body, err := readByteMetricsRequest(requests, tc.proto, tc.compressor)
 				var response *framer
 				if err == nil {
 					response, err = newByteMetricsResponse(tc.proto, tc.compressor, head.stream, tc.bodySize)
 				}
-				if err == nil && tc.proto == protoVersion5 {
-					err = response.prepareModernLayout()
-				}
-				if err == nil {
+
+				if tc.proto == protoVersion5 && err == nil {
+					segmentWriter := newSegmentWriter(server, time.Second*3, time.Millisecond*200, make(chan struct{}), tc.compressor)
+					_, err = segmentWriter.writeContext(context.Background(), response.buf)
+				} else if err == nil {
 					_, err = server.Write(response.buf)
 				}
 				// Bodies as they were before compression and after decompression.
 				serverResult <- result{counts: byteCounts{int64(len(body)), int64(tc.bodySize)}, err: err}
 			}()
 			received := make(chan error, 1)
-			go func() { received <- c.recv(c.ctx, true) }()
+			go func() { received <- c.recv(c.ctx) }()
 			_, err := c.execWithMetrics(c.ctx, &writeQueryFrame{
 				statement: strings.Repeat("query ", 256), params: queryParams{consistency: One},
 			}, nil, metrics)
@@ -479,12 +483,15 @@ func TestByteMetricsSharedSegment(t *testing.T) {
 					execErrs <- err
 				}(statement, metrics[i])
 			}
+			// Concurrent requests may be batched into a shared segment, so read
+			// them through a reader that keeps the rest of a segment buffered.
 			// Answer every request in one self-contained segment. Each response
 			// body is 4 bytes longer than its request body, so each attempt can
 			// be checked against its own request.
+			requests := newByteMetricsServerReader(server, protoVersion5, compressor)
 			var payload []byte
 			for range statements {
-				head, body, err := readByteMetricsRequest(server, protoVersion5, compressor)
+				head, body, err := readByteMetricsRequest(requests, protoVersion5, compressor)
 				require.NoError(t, err)
 				response, err := newByteMetricsResponse(protoVersion5, nil, head.stream, len(body)+4)
 				require.NoError(t, err)
@@ -492,14 +499,21 @@ func TestByteMetricsSharedSegment(t *testing.T) {
 			}
 			var segment []byte
 			var err error
-			if compressed {
-				segment, err = newCompressedSegment(payload, true, compressor)
-			} else {
-				segment, err = newUncompressedSegment(payload, true)
-			}
+			codec := newSegmentCodec(compressor)
+			segment, err = codec.encodeInto(nil, [][]byte{payload}, true)
 			require.NoError(t, err)
+			// recv dispatches one frame per call, so drain every response
+			// from the shared segment.
 			received := make(chan error, 1)
-			go func() { received <- c.recv(c.ctx, true) }()
+			go func() {
+				for range statements {
+					if err := c.recv(c.ctx); err != nil {
+						received <- err
+						return
+					}
+				}
+				received <- nil
+			}()
 			_, err = server.Write(segment)
 			require.NoError(t, err)
 			require.NoError(t, <-received)
@@ -534,7 +548,7 @@ func TestByteMetricsLateResponse(t *testing.T) {
 	response, err := newByteMetricsResponse(protoVersion4, nil, head.stream, 4)
 	require.NoError(t, err)
 	received := make(chan error, 1)
-	go func() { received <- c.recv(c.ctx, true) }()
+	go func() { received <- c.recv(c.ctx) }()
 	_, err = server.Write(response.buf)
 	require.NoError(t, err)
 	require.NoError(t, <-received)
@@ -570,7 +584,7 @@ func TestByteMetricsPartialRead(t *testing.T) {
 	response, err := newByteMetricsResponse(protoVersion4, nil, head.stream, 24)
 	require.NoError(t, err)
 	received := make(chan error, 1)
-	go func() { received <- c.recv(c.ctx, true) }()
+	go func() { received <- c.recv(c.ctx) }()
 	// Send the header and only part of the body before the connection closes.
 	_, err = server.Write(response.buf[:frameHeadSize+5])
 	require.NoError(t, err)
