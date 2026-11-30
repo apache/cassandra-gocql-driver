@@ -1187,12 +1187,9 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 	}
 
 	var n int
-
+	n, err = c.w.writeContext(ctx, framer.buf)
 	if err == nil {
-		n, err = c.w.writeContext(ctx, framer.buf)
-		if err == nil {
-			bm.addTx(framer.uncompressedBodySize)
-		}
+		bm.addTx(framer.uncompressedBodySize)
 	}
 	if err != nil {
 		// closeWithError will block waiting for this stream to either receive a response
