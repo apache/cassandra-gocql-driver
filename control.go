@@ -403,7 +403,7 @@ func (c *controlConn) registerEvents(conn *Conn) error {
 	framer, err := conn.execInternal(context.Background(),
 		&writeRegisterFrame{
 			events: events,
-		}, nil)
+		}, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -538,7 +538,7 @@ func (c *controlConn) writeFrame(w frameBuilder) (frame, error) {
 		return nil, errNoControl
 	}
 
-	framer, err := ch.conn.execInternal(context.Background(), w, nil)
+	framer, err := ch.conn.execInternal(context.Background(), w, nil, nil)
 	if err != nil {
 		return nil, err
 	}

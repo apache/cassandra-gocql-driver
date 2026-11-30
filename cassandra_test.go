@@ -3372,7 +3372,7 @@ func TestNegativeStream(t *testing.T) {
 		return f.finish()
 	})
 
-	frame, err := conn.execInternal(context.Background(), writer, nil)
+	frame, err := conn.execInternal(context.Background(), writer, nil, nil)
 	if err == nil {
 		t.Fatalf("expected to get an error on stream %d", stream)
 	} else if frame != nil {

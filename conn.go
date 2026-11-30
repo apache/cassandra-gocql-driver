@@ -640,7 +640,7 @@ func (c *Conn) heartBeat(ctx context.Context) {
 		case <-timer.C:
 		}
 
-		framer, err := c.execInternal(context.Background(), &writeOptionsFrame{}, nil)
+		framer, err := c.execInternal(context.Background(), &writeOptionsFrame{}, nil, nil)
 		if err != nil {
 			failures++
 			continue
@@ -1120,10 +1120,6 @@ func (c *Conn) addCall(call *callReq) error {
 	}
 	c.calls[call.streamID] = call
 	return nil
-}
-
-func (c *Conn) exec(ctx context.Context, req frameBuilder, tracer Tracer) (*framer, error) {
-	return c.execWithMetrics(ctx, req, tracer, nil)
 }
 
 func (c *Conn) execWithMetrics(ctx context.Context, req frameBuilder, tracer Tracer, bm *byteMetrics) (*framer, error) {
@@ -1717,7 +1713,7 @@ func (c *Conn) UseKeyspace(keyspace string) error {
 	q := &writeQueryFrame{statement: `USE "` + keyspace + `"`}
 	q.params.consistency = c.session.cons
 
-	framer, err := c.execInternal(c.ctx, q, nil)
+	framer, err := c.execInternal(c.ctx, q, nil, nil)
 	if err != nil {
 		return err
 	}
