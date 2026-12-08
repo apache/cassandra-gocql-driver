@@ -1890,29 +1890,7 @@ func (l CollectionType) marshalListSet(value interface{}) ([]byte, error) {
 
 	switch k {
 	case reflect.Slice, reflect.Array:
-		buf := &bytes.Buffer{}
-		n := rv.Len()
-
-		if err := writeCollectionSize(n, buf); err != nil {
-			return nil, err
-		}
-
-		for i := 0; i < n; i++ {
-			item, err := Marshal(l.Elem, rv.Index(i).Interface())
-			if err != nil {
-				return nil, err
-			}
-			itemLen := len(item)
-			// Set the value to null for supported protocols
-			if item == nil {
-				itemLen = -1
-			}
-			if err := writeCollectionSize(itemLen, buf); err != nil {
-				return nil, err
-			}
-			buf.Write(item)
-		}
-		return buf.Bytes(), nil
+		return l.marshalListSetElements(value, rv)
 	case reflect.Map:
 		elem := t.Elem()
 		if elem.Kind() == reflect.Struct && elem.NumField() == 0 {
@@ -1921,10 +1899,136 @@ func (l CollectionType) marshalListSet(value interface{}) ([]byte, error) {
 			for i := 0; i < len(keys); i++ {
 				keys[i] = rkeys[i].Interface()
 			}
-			return l.Marshal(keys)
+			// Marshal the keys directly instead of going through l.Marshal, so
+			// that an element error is reported once, against the map the caller
+			// passed, and not again against the temporary []interface{}.
+			return l.marshalListSetElements(value, reflect.ValueOf(keys))
 		}
 	}
 	return nil, marshalErrorf("can not marshal %T into collection. Accepted types: slice, array, map[]struct.", value)
+}
+
+// marshalListSetElements marshals every element of the slice or array elems.
+// value is the original value passed by the caller and is only used to add
+// context to errors.
+func (l CollectionType) marshalListSetElements(value interface{}, elems reflect.Value) ([]byte, error) {
+	buf := &bytes.Buffer{}
+	n := elems.Len()
+
+	if err := writeCollectionSize(n, buf); err != nil {
+		return nil, err
+	}
+
+	for i := 0; i < n; i++ {
+		item, err := Marshal(l.Elem, elems.Index(i).Interface())
+		if err != nil {
+			return nil, collectionMarshalError(err, "can not marshal %T into %s", value, cqlTypeString(l))
+		}
+		itemLen := len(item)
+		// Set the value to null for supported protocols
+		if item == nil {
+			itemLen = -1
+		}
+		if err := writeCollectionSize(itemLen, buf); err != nil {
+			return nil, err
+		}
+		buf.Write(item)
+	}
+	return buf.Bytes(), nil
+}
+
+// cqlTypeString returns a readable CQL name for t, such as "set(uuid)", for use
+// in error messages.
+//
+// CollectionType.String is not used for this because it formats its element
+// types with %s, which prints "{}" for the simple types such as UUID or int
+// (they do not implement fmt.Stringer), giving "set({})".
+func cqlTypeString(t TypeInfo) string {
+	switch ti := t.(type) {
+	case CollectionType:
+		switch ti.typ {
+		case TypeMap:
+			return fmt.Sprintf("map(%s, %s)", cqlTypeString(ti.Key), cqlTypeString(ti.Elem))
+		case TypeList:
+			return fmt.Sprintf("list(%s)", cqlTypeString(ti.Elem))
+		case TypeSet:
+			return fmt.Sprintf("set(%s)", cqlTypeString(ti.Elem))
+		}
+		return ti.String()
+	case VectorType:
+		return fmt.Sprintf("vector(%s, %d)", cqlTypeString(ti.SubType), ti.Dimensions)
+	case TupleTypeInfo:
+		names := make([]string, len(ti.Elems))
+		for i, e := range ti.Elems {
+			names[i] = cqlTypeString(e)
+		}
+		return "tuple(" + strings.Join(names, ", ") + ")"
+	case UDTTypeInfo:
+		return ti.Name
+	}
+	switch typ := t.Type(); typ {
+	case TypeAscii:
+		return "ascii"
+	case TypeBigInt:
+		return "bigint"
+	case TypeBlob:
+		return "blob"
+	case TypeBoolean:
+		return "boolean"
+	case TypeCounter:
+		return "counter"
+	case TypeDate:
+		return "date"
+	case TypeDecimal:
+		return "decimal"
+	case TypeDouble:
+		return "double"
+	case TypeDuration:
+		return "duration"
+	case TypeFloat:
+		return "float"
+	case TypeInet:
+		return "inet"
+	case TypeInt:
+		return "int"
+	case TypeSmallInt:
+		return "smallint"
+	case TypeText:
+		return "text"
+	case TypeTime:
+		return "time"
+	case TypeTimestamp:
+		return "timestamp"
+	case TypeTimeUUID:
+		return "timeuuid"
+	case TypeTinyInt:
+		return "tinyint"
+	case TypeUUID:
+		return "uuid"
+	case TypeVarchar:
+		return "varchar"
+	case TypeVarint:
+		return "varint"
+	default:
+		return fmt.Sprintf("%v", t)
+	}
+}
+
+// collectionMarshalError adds collection context to an error returned while
+// marshaling one element (or map key/value) of a collection. The result reads
+// "<context>: <cause>".
+//
+// If the cause is a MarshalError the result is a MarshalError too, so callers
+// that check for that type keep working. Any other cause (for example an
+// error returned by a custom Marshaler, or a UUID parse error) is wrapped with
+// %w instead: turning it into a MarshalError would hide the original error
+// from errors.Is and errors.As.
+func collectionMarshalError(cause error, format string, args ...interface{}) error {
+	context := fmt.Sprintf(format, args...)
+	if _, ok := cause.(MarshalError); ok {
+		return marshalErrorf("%s: %s", context, cause)
+	}
+	return fmt.Errorf("%s: %w", context, cause)
 }
 
 func readCollectionSize(data []byte) (int, int, error) {
@@ -2087,7 +2191,7 @@ func (c CollectionType) marshalMap(value interface{}) ([]byte, error) {
 	for i := range keys {
 		item, err := Marshal(c.Key, keys[i].Interface())
 		if err != nil {
-			return nil, err
+			return nil, collectionMarshalError(err, "can not marshal %T into %s: invalid map key", value, cqlTypeString(c))
 		}
 		itemLen := len(item)
 		// Set the key to null for supported protocols
@@ -2101,7 +2205,7 @@ func (c CollectionType) marshalMap(value interface{}) ([]byte, error) {
 
 		item, err = Marshal(c.Elem, rv.MapIndex(keys[i]).Interface())
 		if err != nil {
-			return nil, err
+			return nil, collectionMarshalError(err, "can not marshal %T into %s: invalid map value", value, cqlTypeString(c))
 		}
 		itemLen = len(item)
 		// Set the value to null for supported protocols
