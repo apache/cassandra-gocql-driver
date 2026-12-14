@@ -688,6 +688,12 @@ func (s *Session) getConn() *Conn {
 
 // Returns statement metadata for the purposes of generating a routing key.
 // If keyspace == "" it uses the keyspace which is specified in Cluster.Keyspace
+//
+// Concurrent calls for the same keyspace and statement share a single lookup.
+// The lookup is not tied to the context of the call that started it: it runs
+// with the session's context so that a caller giving up does not fail the
+// other callers waiting for the same result. Every caller waits for the
+// result against its own ctx.
 func (s *Session) routingStatementMetadata(ctx context.Context, stmt string, keyspace string) (*StatementMetadata, error) {
 	if keyspace == "" {
 		keyspace = s.cfg.Keyspace
@@ -698,44 +704,55 @@ func (s *Session) routingStatementMetadata(ctx context.Context, stmt string, key
 
 	// Using here keyspace + stmt as a cache key because
 	// the query keyspace could be overridden via SetKeyspace
+	var inflight *inflightCachedEntry
 	entry, cached := s.routingMetadataCache.lru.Get(key)
 	if cached {
-		// done accessing the cache
-		s.routingMetadataCache.mu.Unlock()
 		// the entry is an inflight struct similar to that used by
 		// Conn to prepare statements
-		inflight := entry.(*inflightCachedEntry)
+		inflight = entry.(*inflightCachedEntry)
+	} else {
+		// create a new inflight entry while the data is created
+		inflight = &inflightCachedEntry{done: make(chan struct{})}
+		s.routingMetadataCache.lru.Add(key, inflight)
+		go s.fetchRoutingStatementMetadata(inflight, key, stmt, keyspace)
+	}
+	s.routingMetadataCache.mu.Unlock()
 
-		// wait for any inflight work
-		inflight.wg.Wait()
-
+	// wait for any inflight work, but only for as long as the context of
+	// this call allows
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-inflight.done:
 		if inflight.err != nil {
 			return nil, inflight.err
 		}
 
-		key, _ := inflight.value.(*StatementMetadata)
+		meta, _ := inflight.value.(*StatementMetadata)
 
-		return key, nil
+		return meta, nil
 	}
+}
 
-	// create a new inflight entry while the data is created
-	inflight := new(inflightCachedEntry)
-	inflight.wg.Add(1)
-	defer inflight.wg.Done()
-	s.routingMetadataCache.lru.Add(key, inflight)
-	s.routingMetadataCache.mu.Unlock()
+// fetchRoutingStatementMetadata does the work for an inflight entry created by
+// routingStatementMetadata and then closes inflight.done. It uses the session's
+// context instead of the context of any caller, so the lookup finishes even if
+// the caller that started it is no longer waiting, since other callers may be
+// waiting for the same result.
+func (s *Session) fetchRoutingStatementMetadata(inflight *inflightCachedEntry, key, stmt, keyspace string) {
+	// err and value must be set before done is closed, the waiters read them
+	// after receiving from done.
+	defer close(inflight.done)
 
-	var meta StatementMetadata
-	meta, inflight.err = s.StatementMetadata(ctx, stmt, keyspace)
-	if inflight.err != nil {
+	meta, err := s.StatementMetadata(s.ctx, stmt, keyspace)
+	if err != nil {
+		inflight.err = err
 		// don't cache this error
 		s.routingMetadataCache.Remove(key)
-		return nil, inflight.err
+		return
 	}
 
 	inflight.value = &meta
-
-	return &meta, nil
 }
 
 // StatementMetadata represents various metadata about a statement.
@@ -2368,7 +2385,8 @@ func (r *routingKeyInfoLRU) Max(max int) {
 }
 
 type inflightCachedEntry struct {
-	wg    sync.WaitGroup
+	// done is closed once err and value have been set.
+	done  chan struct{}
 	err   error
 	value interface{}
 }
