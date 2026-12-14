@@ -787,6 +787,10 @@ func (c *Conn) maybeSwitchToSegments(host *DialedHost) {
 	if c.version >= protoVersion5 {
 		c.logger.Debug("Switching to segments for connection", NewLogFieldStringer("write_timeout", c.session.cfg.WriteTimeout), NewLogFieldStringer("write_coalesce_wait_time", c.session.cfg.WriteCoalesceWaitTime))
 		// Use segments writer which basically batches multiple frames into a single segment before flushing them to the connection.
+		if c.session.cfg.WriteCoalesceWaitTime <= 0 {
+			c.logger.Warning("ClusterConfig.WriteCoalesceWaitTime is set to 0 and protocol v5 is used. Consider setting it to a value greater than 0.")
+		}
+
 		segmentWriter := newSegmentWriter(host.Conn, c.writeTimeout, c.session.cfg.WriteCoalesceWaitTime, c.ctx.Done(), c.compressor)
 		segmentReader := newSegmentReader(c.r, newSegmentCodec(c.compressor))
 		c.w = segmentWriter

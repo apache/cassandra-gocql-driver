@@ -1654,7 +1654,7 @@ func TestSegmentWriter_MultipleFrames(t *testing.T) {
 	defer server.Close()
 	defer client.Close()
 
-	sw := newSegmentWriter(client, time.Second*10, time.Microsecond*400, make(chan struct{}), nil)
+	sw := newSegmentWriter(client, time.Second*10, time.Millisecond*40, make(chan struct{}), nil)
 	go func() {
 		_, err := sw.writeContext(context.Background(), []byte("one"))
 		require.NoError(t, err)
