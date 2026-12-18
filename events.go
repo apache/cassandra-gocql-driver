@@ -195,7 +195,7 @@ func (s *Session) handleNodeUp(eventIp net.IP, eventPort int) {
 	s.logger.Info("Node is UP.",
 		NewLogFieldStringer("event_ip", eventIp), NewLogFieldInt("event_port", eventPort))
 
-	host, ok := s.ring.getHostByIP(eventIp.String())
+	host, ok := s.ring.getHostByIP(eventIp)
 	if !ok {
 		s.debounceRingRefresh()
 		return
@@ -233,7 +233,7 @@ func (s *Session) handleNodeDown(ip net.IP, port int) {
 	s.logger.Warning("Node is DOWN.",
 		NewLogFieldIP("host_addr", ip), NewLogFieldInt("port", port))
 
-	host, ok := s.ring.getHostByIP(ip.String())
+	host, ok := s.ring.getHostByIP(ip)
 	if ok {
 		host.setState(NodeDown)
 		if s.cfg.filterHost(host) {
