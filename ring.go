@@ -26,6 +26,7 @@ package gocql
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 )
@@ -40,8 +41,6 @@ type ring struct {
 	// hosts are the set of all hosts in the cassandra ring that we know of.
 	// key of map is host_id.
 	hosts map[string]*HostInfo
-	// hostIPToUUID maps host native address to host_id.
-	hostIPToUUID map[string]string
 
 	hostList []*HostInfo
 	pos      uint32
@@ -60,11 +59,27 @@ func (r *ring) rrHost() *HostInfo {
 	return r.hostList[pos%len(r.hostList)]
 }
 
-func (r *ring) getHostByIP(ip string) (*HostInfo, bool) {
+// getHostByIP returns the host whose node-to-node address equals ip. This is the
+// address that Cassandra reports in topology and status change events.
+//
+// The lookup scans the ring rather than keeping an index keyed by address,
+// because a host's address can change after the host is added: HostInfo.update
+// fills in a broadcast address that was missing. If several hosts share ip, as
+// when a new node reuses the address of a host that is still in the ring, the
+// most recently added host is returned.
+func (r *ring) getHostByIP(ip net.IP) (*HostInfo, bool) {
+	if !validIpAddr(ip) {
+		return nil, false
+	}
+
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	hi, ok := r.hostIPToUUID[ip]
-	return r.hosts[hi], ok
+	for i := len(r.hostList) - 1; i >= 0; i-- {
+		if host := r.hostList[i]; host.nodeToNodeAddress().Equal(ip) {
+			return host, true
+		}
+	}
+	return nil, false
 }
 
 func (r *ring) getHost(hostID string) (host *HostInfo, ok bool) {
@@ -112,14 +127,10 @@ func (r *ring) addHostIfMissing(host *HostInfo) (*HostInfo, bool) {
 	if r.hosts == nil {
 		r.hosts = make(map[string]*HostInfo)
 	}
-	if r.hostIPToUUID == nil {
-		r.hostIPToUUID = make(map[string]string)
-	}
 
 	existing, ok := r.hosts[hostID]
 	if !ok {
 		r.hosts[hostID] = host
-		r.hostIPToUUID[host.nodeToNodeAddress().String()] = hostID
 		existing = host
 		r.hostList = append(r.hostList, host)
 	}
@@ -132,11 +143,8 @@ func (r *ring) removeHost(hostID string) bool {
 	if r.hosts == nil {
 		r.hosts = make(map[string]*HostInfo)
 	}
-	if r.hostIPToUUID == nil {
-		r.hostIPToUUID = make(map[string]string)
-	}
 
-	h, ok := r.hosts[hostID]
+	_, ok := r.hosts[hostID]
 	if ok {
 		for i, host := range r.hostList {
 			if host.HostID() == hostID {
@@ -144,7 +152,6 @@ func (r *ring) removeHost(hostID string) bool {
 				break
 			}
 		}
-		delete(r.hostIPToUUID, h.nodeToNodeAddress().String())
 	}
 	delete(r.hosts, hostID)
 	r.mu.Unlock()

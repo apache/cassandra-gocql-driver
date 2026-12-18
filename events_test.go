@@ -58,3 +58,25 @@ func TestEventDebounce(t *testing.T) {
 		t.Fatalf("expected to see %d events but got %d", eventCount, eventsSeen)
 	}
 }
+
+// TestSession_HandleNodeDown_RemovedHost verifies that handleNodeDown ignores the
+// old address of a host whose address changed before it was removed.
+func TestSession_HandleNodeDown_RemovedHost(t *testing.T) {
+	s := &Session{logger: nopLogger{}}
+
+	host := &HostInfo{
+		hostId:         MustRandomUUID().String(),
+		connectAddress: net.IPv4(1, 1, 1, 1),
+		peer:           net.IPv4(1, 1, 1, 1),
+	}
+	s.ring.addHostIfMissing(host)
+	host.update(&HostInfo{broadcastAddress: net.IPv4(2, 2, 2, 2)})
+	s.ring.removeHost(host.HostID())
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("handleNodeDown panicked: %v", r)
+		}
+	}()
+	s.handleNodeDown(net.IPv4(1, 1, 1, 1), 9042)
+}

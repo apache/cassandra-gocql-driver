@@ -63,3 +63,84 @@ func TestRing_AddHostIfMissing_Existing(t *testing.T) {
 		t.Fatalf("returned host same pointer: %p != %p", h1, host)
 	}
 }
+
+// TestRing_GetHostByIP_AddressFilledInLater verifies that getHostByIP finds a
+// host by its current node-to-node address. A host read from system.peers starts
+// with only a peer address. HostInfo.update can later fill in a broadcast
+// address, which then takes precedence.
+func TestRing_GetHostByIP_AddressFilledInLater(t *testing.T) {
+	ring := &ring{}
+
+	host := &HostInfo{
+		hostId:         MustRandomUUID().String(),
+		connectAddress: net.IPv4(1, 1, 1, 1),
+		peer:           net.IPv4(1, 1, 1, 1),
+	}
+	ring.addHostIfMissing(host)
+	host.update(&HostInfo{broadcastAddress: net.IPv4(2, 2, 2, 2)})
+
+	if h, ok := ring.getHostByIP(net.IPv4(2, 2, 2, 2)); !ok || h != host {
+		t.Fatalf("getHostByIP(2.2.2.2) = (%v, %v), want the host", h, ok)
+	}
+}
+
+// TestRing_GetHostByIP_RemovedHost verifies that getHostByIP finds neither the
+// old nor the new address of a host whose address changed before it was removed.
+func TestRing_GetHostByIP_RemovedHost(t *testing.T) {
+	ring := &ring{}
+
+	host := &HostInfo{
+		hostId:         MustRandomUUID().String(),
+		connectAddress: net.IPv4(1, 1, 1, 1),
+		peer:           net.IPv4(1, 1, 1, 1),
+	}
+	ring.addHostIfMissing(host)
+	host.update(&HostInfo{broadcastAddress: net.IPv4(2, 2, 2, 2)})
+	ring.removeHost(host.HostID())
+
+	for _, ip := range []net.IP{net.IPv4(1, 1, 1, 1), net.IPv4(2, 2, 2, 2)} {
+		if h, ok := ring.getHostByIP(ip); ok || h != nil {
+			t.Fatalf("getHostByIP(%v) = (%v, %v) after the host was removed, want (nil, false)", ip, h, ok)
+		}
+	}
+}
+
+// TestRing_GetHostByIP_SharedAddress verifies that when several hosts share a
+// node-to-node address, getHostByIP returns the most recently added one, and
+// that removing it leaves the other host findable.
+func TestRing_GetHostByIP_SharedAddress(t *testing.T) {
+	ring := &ring{}
+
+	newHost := func() *HostInfo {
+		return &HostInfo{
+			hostId:         MustRandomUUID().String(),
+			connectAddress: net.IPv4(1, 1, 1, 1),
+			peer:           net.IPv4(1, 1, 1, 1),
+		}
+	}
+	older, newer := newHost(), newHost()
+	ring.addHostIfMissing(older)
+	ring.addHostIfMissing(newer)
+
+	if h, ok := ring.getHostByIP(net.IPv4(1, 1, 1, 1)); !ok || h != newer {
+		t.Fatalf("getHostByIP(1.1.1.1) = (%v, %v), want the newer host", h, ok)
+	}
+
+	ring.removeHost(newer.HostID())
+	if h, ok := ring.getHostByIP(net.IPv4(1, 1, 1, 1)); !ok || h != older {
+		t.Fatalf("getHostByIP(1.1.1.1) = (%v, %v) after removing the newer host, want the older host", h, ok)
+	}
+}
+
+// TestRing_GetHostByIP_UnspecifiedAddress verifies that getHostByIP doesn't
+// match a host that has neither a broadcast nor a peer address.
+func TestRing_GetHostByIP_UnspecifiedAddress(t *testing.T) {
+	ring := &ring{}
+	ring.addHostIfMissing(&HostInfo{hostId: MustRandomUUID().String(), connectAddress: net.IPv4(1, 1, 1, 1)})
+
+	for _, ip := range []net.IP{nil, net.IPv4zero} {
+		if h, ok := ring.getHostByIP(ip); ok {
+			t.Fatalf("getHostByIP(%v) = (%v, true), want no match", ip, h)
+		}
+	}
+}
