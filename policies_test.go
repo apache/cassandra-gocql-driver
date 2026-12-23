@@ -802,6 +802,56 @@ func TestHostPolicy_TokenAware_RackAware(t *testing.T) {
 	expectNoMoreHosts(t, iter)
 }
 
+// With a rack-aware fallback, the replicas outside the local rack are tried
+// tier by tier: other racks of the local data center, then other data centers.
+// A data center with one rack leaves the first of those tiers empty.
+func TestHostPolicy_TokenAware_RackAware_NoReplicaInOtherLocalRacks(t *testing.T) {
+	const keyspace = "myKeyspace"
+	policy := TokenAwareHostPolicy(RackAwareRoundRobinPolicy("local", "a"), NonLocalReplicasFallback())
+	policyInternal := policy.(*tokenAwareHostPolicy)
+	policyInternal.getKeyspaceName = func() string { return keyspace }
+
+	hosts := [...]*HostInfo{
+		{hostId: "0", connectAddress: net.IPv4(10, 0, 0, 1), tokens: []string{"10"}, dataCenter: "local", rack: "a"},
+		{hostId: "1", connectAddress: net.IPv4(10, 0, 0, 2), tokens: []string{"20"}, dataCenter: "remote", rack: "a"},
+		{hostId: "2", connectAddress: net.IPv4(10, 0, 0, 3), tokens: []string{"30"}, dataCenter: "local", rack: "a"},
+		{hostId: "3", connectAddress: net.IPv4(10, 0, 0, 4), tokens: []string{"40"}, dataCenter: "remote", rack: "a"},
+	}
+	for _, host := range hosts {
+		policy.AddHost(host)
+	}
+
+	keyspaceMeta := &KeyspaceMetadata{
+		Name:          keyspace,
+		StrategyClass: "NetworkTopologyStrategy",
+		StrategyOptions: map[string]interface{}{
+			"class":  "NetworkTopologyStrategy",
+			"local":  1,
+			"remote": 1,
+		},
+	}
+	keyspaceMeta.placementStrategy = getStrategy(keyspaceMeta, nopLoggerSingleton)
+	policyInternal.getSchemaMeta = func() *schemaMeta {
+		return &schemaMeta{
+			keyspaceMeta: map[string]*KeyspaceMetadata{
+				keyspace: keyspaceMeta,
+			},
+		}
+	}
+	policy.SetPartitioner("OrderedPartitioner")
+
+	query := &Query{}
+	query.getKeyspace = func() string { return keyspace }
+	query.RoutingKey([]byte("05"))
+	iter := policy.Pick(newInternalQuery(query, nil))
+
+	expectHosts(t, "replica in the local rack", iter, "0")
+	expectHosts(t, "replica in another data center", iter, "1")
+	expectHosts(t, "other host in the local rack", iter, "2")
+	expectHosts(t, "other host in another data center", iter, "3")
+	expectNoMoreHosts(t, iter)
+}
+
 // TestHostPolicy_TokenAware_MultiKeyspace tests that token-aware routing works
 // for queries to keyspaces other than the session's default keyspace.
 func TestHostPolicy_TokenAware_MultiKeyspace(t *testing.T) {
