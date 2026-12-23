@@ -85,6 +85,30 @@ func TestCassVersionBefore(t *testing.T) {
 
 }
 
+func TestCassVersionNodeUpDelay(t *testing.T) {
+	tests := []struct {
+		version cassVersion
+		delay   time.Duration
+	}{
+		{cassVersion{2, 1, 22, ""}, 10 * time.Second},
+		{cassVersion{2, 2, 0, ""}, 0},
+		{cassVersion{2, 2, 19, ""}, 0},
+		{cassVersion{3, 0, 8, ""}, 0},
+		{cassVersion{3, 11, 19, ""}, 0},
+		{cassVersion{4, 0, 20, ""}, 0},
+		{cassVersion{4, 1, 11, ""}, 0},
+		{cassVersion{5, 0, 8, ""}, 0},
+	}
+
+	for _, test := range tests {
+		t.Run(test.version.String(), func(t *testing.T) {
+			if delay := test.version.nodeUpDelay(); delay != test.delay {
+				t.Errorf("expected a delay of %v, got %v", test.delay, delay)
+			}
+		})
+	}
+}
+
 func TestNewHostInfoFromRow(t *testing.T) {
 	id := MustRandomUUID()
 	row := map[string]interface{}{
