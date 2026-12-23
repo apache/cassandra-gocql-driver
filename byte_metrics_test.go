@@ -575,7 +575,7 @@ func TestByteMetricsPartialRead(t *testing.T) {
 	_, err = server.Write(response.buf[:frameHeadSize+5])
 	require.NoError(t, err)
 	require.NoError(t, server.Close())
-	require.NoError(t, <-received)
-	require.Error(t, <-execErr)
+	require.ErrorIs(t, <-received, io.ErrUnexpectedEOF)
+	require.ErrorIs(t, <-execErr, io.ErrUnexpectedEOF)
 	require.Equal(t, byteCounts{bytesTx: int64(len(body))}, metrics.snapshot())
 }
