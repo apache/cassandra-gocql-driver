@@ -793,14 +793,16 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 		}
 
 		if t.nonLocalReplicasFallback {
-			for j < len(remote) && k < len(remote[j]) {
-				h := remote[j][k]
-				k++
-
+			for j < len(remote) {
+				// A tier can be empty, as when no other rack of the local
+				// data center holds a replica.
 				if k >= len(remote[j]) {
 					j++
 					k = 0
+					continue
 				}
+				h := remote[j][k]
+				k++
 
 				if h.IsUp() {
 					used[h] = true
