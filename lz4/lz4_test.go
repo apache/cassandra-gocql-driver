@@ -28,10 +28,14 @@
 package lz4
 
 import (
+	"bytes"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -244,6 +248,65 @@ func TestLZ4Compressor_AppendGrowSliceWithData(t *testing.T) {
 			require.Equal(t, tt.src, result[len(tt.decodeDst):])
 		})
 	}
+}
+
+func TestLZ4Compressor_CompressWithCapacityDoesNotAllocate(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops values at random under the race detector")
+	}
+
+	c := LZ4Compressor{}
+	src := bytes.Repeat([]byte("SELECT * FROM ks.tbl WHERE id = ?; "), 32)
+	tests := []struct {
+		name     string
+		compress func(dst []byte) ([]byte, error)
+	}{
+		{
+			name:     "AppendCompressedWithLength",
+			compress: func(dst []byte) ([]byte, error) { return c.AppendCompressedWithLength(dst, src) },
+		},
+		{
+			name:     "AppendCompressed",
+			compress: func(dst []byte) ([]byte, error) { return c.AppendCompressed(dst, src) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dst, err := tt.compress(nil)
+			require.NoError(t, err)
+
+			allocs := testing.AllocsPerRun(100, func() {
+				if _, err := tt.compress(dst[:0]); err != nil {
+					t.Fatal(err)
+				}
+			})
+			assert.Zero(t, allocs)
+		})
+	}
+}
+
+func TestLZ4Compressor_ConcurrentCompress(t *testing.T) {
+	c := LZ4Compressor{}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		src := bytes.Repeat([]byte(fmt.Sprintf("goroutine %d payload; ", g)), 512)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				compressed, err := c.AppendCompressedWithLength(nil, src)
+				if !assert.NoError(t, err) {
+					return
+				}
+				decompressed, err := c.AppendDecompressedWithLength(nil, compressed)
+				if !assert.NoError(t, err) || !assert.Equal(t, src, decompressed) {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func createBufWithCapAndData(data string, cap int) []byte {

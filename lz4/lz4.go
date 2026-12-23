@@ -27,9 +27,26 @@ package lz4
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/pierrec/lz4/v4"
 )
+
+// compressorPool reuses lz4 compression state across calls. A lz4.Compressor
+// carries a ~136 KiB match table, so declaring one per call heap-allocates and
+// zeroes that for every compressed frame (and every protocol v5 segment). It
+// keeps no reference to src or dst and CompressBlock resets it on entry, so
+// any pooled value can serve any call.
+var compressorPool = sync.Pool{
+	New: func() any { return new(lz4.Compressor) },
+}
+
+func compressBlock(src, dst []byte) (int, error) {
+	c := compressorPool.Get().(*lz4.Compressor)
+	n, err := c.CompressBlock(src, dst)
+	compressorPool.Put(c)
+	return n, err
+}
 
 // LZ4Compressor implements the gocql.Compressor interface and can be used to
 // compress incoming and outgoing frames. According to the Cassandra docs the
@@ -54,8 +71,7 @@ func (s LZ4Compressor) AppendCompressedWithLength(dst, src []byte) ([]byte, erro
 	oldDstLen := len(dst)
 	dst = grow(dst, maxLength+dataLengthSize)
 
-	var compressor lz4.Compressor
-	n, err := compressor.CompressBlock(src, dst[oldDstLen+dataLengthSize:])
+	n, err := compressBlock(src, dst[oldDstLen+dataLengthSize:])
 	// According to lz4.CompressBlock doc, it doesn't fail as long as the dst
 	// buffer length is at least lz4.CompressBlockBound(len(data))) bytes, but
 	// we check for error anyway just to be thorough.
@@ -86,8 +102,7 @@ func (s LZ4Compressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 	oldDstLen := len(dst)
 	dst = grow(dst, maxLength)
 
-	var compressor lz4.Compressor
-	n, err := compressor.CompressBlock(src, dst[oldDstLen:])
+	n, err := compressBlock(src, dst[oldDstLen:])
 	if err != nil {
 		return nil, err
 	}
