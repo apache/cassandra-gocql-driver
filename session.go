@@ -466,7 +466,7 @@ func (s *Session) reconnectDownedHosts(intv time.Duration) {
 					NewLogFieldIP("host_addr", h.ConnectAddress()),
 					NewLogFieldInt("host_port", h.Port()),
 					NewLogFieldString("host_id", h.HostID()))
-				// we let the pool call handleNodeConnected to change the host state
+				// we let the pool call handlePoolConnected to change the host state
 				s.pool.addHost(h)
 			}
 		case <-s.ctx.Done():

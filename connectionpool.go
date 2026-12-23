@@ -295,6 +295,43 @@ func (p *policyConnPool) removeHost(hostID string) {
 	go pool.Close()
 }
 
+// isCurrent reports whether pool is the pool of its host, rather than one that
+// was closed or replaced.
+func (p *policyConnPool) isCurrent(pool *hostConnPool) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hostConnPools[pool.host.HostID()] == pool
+}
+
+// markHostUp marks the host of pool up if pool is the pool of its host, and
+// reports whether it is. Pools are removed under the lock held here, so a
+// pool that its host has lost does not mark the host up.
+func (p *policyConnPool) markHostUp(pool *hostConnPool) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.hostConnPools[pool.host.HostID()] != pool {
+		return false
+	}
+	pool.host.setState(NodeUp)
+	return true
+}
+
+// removePool removes and closes pool if it is the pool of its host, and
+// reports whether it was.
+func (p *policyConnPool) removePool(pool *hostConnPool) bool {
+	hostID := pool.host.HostID()
+	p.mu.Lock()
+	if p.hostConnPools[hostID] != pool {
+		p.mu.Unlock()
+		return false
+	}
+	delete(p.hostConnPools, hostID)
+	p.mu.Unlock()
+
+	go pool.Close()
+	return true
+}
+
 // hostConnPool is a connection pool for a single host.
 // Connection selection is based on a provided ConnSelectionPolicy
 type hostConnPool struct {
@@ -461,8 +498,7 @@ func (pool *hostConnPool) fill() {
 			pool.fillingStopped(err)
 			return
 		}
-		// notify the session that this node is connected
-		go pool.session.handleNodeConnected(pool.host)
+		pool.session.handlePoolConnected(pool)
 
 		// filled one
 		fillCount--
@@ -476,8 +512,7 @@ func (pool *hostConnPool) fill() {
 		pool.fillingStopped(err)
 
 		if err == nil && startCount > 0 {
-			// notify the session that this node is connected again
-			go pool.session.handleNodeConnected(pool.host)
+			pool.session.handlePoolConnected(pool)
 		}
 	}()
 }
@@ -510,7 +545,6 @@ func (pool *hostConnPool) fillingStopped(err error) {
 	pool.filling = false
 	count := len(pool.conns)
 	host := pool.host
-	port := pool.port
 	pool.mu.Unlock()
 
 	// if we errored and the size is now zero, make sure the host is marked as down
@@ -518,9 +552,7 @@ func (pool *hostConnPool) fillingStopped(err error) {
 	pool.logger.Debug("Logging number of connections of pool after filling stopped.",
 		NewLogFieldIP("host_addr", host.ConnectAddress()), NewLogFieldString("host_id", host.HostID()), NewLogFieldInt("count", count))
 	if err != nil && count == 0 {
-		if pool.session.cfg.ConvictionPolicy.AddFailure(err, host) {
-			pool.session.handleNodeDown(host.ConnectAddress(), port)
-		}
+		pool.session.handlePoolDown(pool, err)
 	}
 }
 

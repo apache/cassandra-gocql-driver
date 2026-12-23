@@ -995,7 +995,7 @@ func TestReconnection(t *testing.T) {
 	defer session.Close()
 
 	h := session.ring.allHosts()[0]
-	session.handleNodeDown(h.ConnectAddress(), h.Port())
+	session.handleHostDown(h)
 
 	if h.State() != NodeDown {
 		t.Fatal("Host should be NodeDown but not.")
