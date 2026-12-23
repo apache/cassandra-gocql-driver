@@ -23,13 +23,15 @@ package gocql
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-type schemaChangesTestListener struct {
+// schemaEvents holds the schema events a listener was called with.
+type schemaEvents struct {
 	KeyspaceCreatedEvents []OnKeyspaceCreatedEvent
 	KeyspaceUpdatedEvents []OnKeyspaceUpdatedEvent
 	KeyspaceDroppedEvents []OnKeyspaceDroppedEvent
@@ -51,101 +53,130 @@ type schemaChangesTestListener struct {
 	TypeDroppedEvents []OnUserTypeDroppedEvent
 }
 
+// schemaChangesTestListener records the events it is called with. The driver
+// calls it from the goroutine that refreshes its schema while the test reads
+// what it recorded.
+type schemaChangesTestListener struct {
+	mu     sync.Mutex
+	events schemaEvents
+}
+
+// received returns the events recorded so far.
+func (s *schemaChangesTestListener) received() schemaEvents {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.events
+}
+
 // OnAggregateCreated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnAggregateCreated(event OnAggregateCreatedEvent) {
-	(*s).AggregateCreatedEvents = append(s.AggregateCreatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.AggregateCreatedEvents = append(s.events.AggregateCreatedEvents, event)
 }
 
 // OnAggregateDropped implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnAggregateDropped(event OnAggregateDroppedEvent) {
-	(*s).AggregateDroppedEvents = append(s.AggregateDroppedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.AggregateDroppedEvents = append(s.events.AggregateDroppedEvents, event)
 }
 
 // OnAggregateUpdated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnAggregateUpdated(event OnAggregateUpdatedEvent) {
-	(*s).AggregateUpdatedEvents = append(s.AggregateUpdatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.AggregateUpdatedEvents = append(s.events.AggregateUpdatedEvents, event)
 }
 
 // OnFunctionCreated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnFunctionCreated(event OnFunctionCreatedEvent) {
-	(*s).FunctionCreatedEvents = append(s.FunctionCreatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.FunctionCreatedEvents = append(s.events.FunctionCreatedEvents, event)
 }
 
 // OnFunctionDropped implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnFunctionDropped(event OnFunctionDroppedEvent) {
-	(*s).FunctionDroppedEvents = append(s.FunctionDroppedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.FunctionDroppedEvents = append(s.events.FunctionDroppedEvents, event)
 }
 
 // OnFunctionUpdated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnFunctionUpdated(event OnFunctionUpdatedEvent) {
-	(*s).FunctionUpdatedEvents = append(s.FunctionUpdatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.FunctionUpdatedEvents = append(s.events.FunctionUpdatedEvents, event)
 }
 
 // OnKeyspaceCreated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnKeyspaceCreated(event OnKeyspaceCreatedEvent) {
-	(*s).KeyspaceCreatedEvents = append(s.KeyspaceCreatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.KeyspaceCreatedEvents = append(s.events.KeyspaceCreatedEvents, event)
 }
 
 // OnKeyspaceDropped implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnKeyspaceDropped(event OnKeyspaceDroppedEvent) {
-	(*s).KeyspaceDroppedEvents = append(s.KeyspaceDroppedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.KeyspaceDroppedEvents = append(s.events.KeyspaceDroppedEvents, event)
 }
 
 // OnKeyspaceUpdated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnKeyspaceUpdated(event OnKeyspaceUpdatedEvent) {
-	(*s).KeyspaceUpdatedEvents = append(s.KeyspaceUpdatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.KeyspaceUpdatedEvents = append(s.events.KeyspaceUpdatedEvents, event)
 }
 
 // OnTableCreated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnTableCreated(event OnTableCreatedEvent) {
-	(*s).TableCreatedEvents = append(s.TableCreatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.TableCreatedEvents = append(s.events.TableCreatedEvents, event)
 }
 
 // OnTableDropped implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnTableDropped(event OnTableDroppedEvent) {
-	(*s).TableDroppedEvents = append(s.TableDroppedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.TableDroppedEvents = append(s.events.TableDroppedEvents, event)
 }
 
 // OnTableUpdated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnTableUpdated(event OnTableUpdatedEvent) {
-	(*s).TableUpdatedEvents = append(s.TableUpdatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.TableUpdatedEvents = append(s.events.TableUpdatedEvents, event)
 }
 
-// OnTypeCreated implements [SchemaChangeListener].
+// OnUserTypeCreated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnUserTypeCreated(event OnUserTypeCreatedEvent) {
-	(*s).TypeCreatedEvents = append(s.TypeCreatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.TypeCreatedEvents = append(s.events.TypeCreatedEvents, event)
 }
 
-// OnTypeDropped implements [SchemaChangeListener].
+// OnUserTypeDropped implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnUserTypeDropped(event OnUserTypeDroppedEvent) {
-	(*s).TypeDroppedEvents = append(s.TypeDroppedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.TypeDroppedEvents = append(s.events.TypeDroppedEvents, event)
 }
 
-// OnTypeUpdated implements [SchemaChangeListener].
+// OnUserTypeUpdated implements [SchemaChangeListener].
 func (s *schemaChangesTestListener) OnUserTypeUpdated(event OnUserTypeUpdatedEvent) {
-	(*s).TypeUpdatedEvents = append(s.TypeUpdatedEvents, event)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.TypeUpdatedEvents = append(s.events.TypeUpdatedEvents, event)
 }
 
 func (s *schemaChangesTestListener) clear() {
-	s.KeyspaceCreatedEvents = nil
-	s.KeyspaceDroppedEvents = nil
-	s.KeyspaceUpdatedEvents = nil
-
-	s.TableCreatedEvents = nil
-	s.TableUpdatedEvents = nil
-	s.TableDroppedEvents = nil
-
-	s.FunctionCreatedEvents = nil
-	s.FunctionUpdatedEvents = nil
-	s.FunctionDroppedEvents = nil
-
-	s.AggregateCreatedEvents = nil
-	s.AggregateUpdatedEvents = nil
-	s.AggregateDroppedEvents = nil
-
-	s.TypeCreatedEvents = nil
-	s.TypeUpdatedEvents = nil
-	s.TypeDroppedEvents = nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = schemaEvents{}
 }
 
 func TestSchemaEvents(t *testing.T) {
@@ -167,21 +198,21 @@ func TestSchemaEvents(t *testing.T) {
 	// During init, existing keyspaces/tables are detected as "new" in the metadata diff,
 	// but the listener must not be notified because the session is not yet initialized.
 	t.Run("no-events-during-initialization", func(t *testing.T) {
-		require.Empty(t, listener.KeyspaceCreatedEvents)
-		require.Empty(t, listener.KeyspaceUpdatedEvents)
-		require.Empty(t, listener.KeyspaceDroppedEvents)
-		require.Empty(t, listener.TableCreatedEvents)
-		require.Empty(t, listener.TableUpdatedEvents)
-		require.Empty(t, listener.TableDroppedEvents)
-		require.Empty(t, listener.FunctionCreatedEvents)
-		require.Empty(t, listener.FunctionUpdatedEvents)
-		require.Empty(t, listener.FunctionDroppedEvents)
-		require.Empty(t, listener.AggregateCreatedEvents)
-		require.Empty(t, listener.AggregateUpdatedEvents)
-		require.Empty(t, listener.AggregateDroppedEvents)
-		require.Empty(t, listener.TypeCreatedEvents)
-		require.Empty(t, listener.TypeUpdatedEvents)
-		require.Empty(t, listener.TypeDroppedEvents)
+		require.Empty(t, listener.received().KeyspaceCreatedEvents)
+		require.Empty(t, listener.received().KeyspaceUpdatedEvents)
+		require.Empty(t, listener.received().KeyspaceDroppedEvents)
+		require.Empty(t, listener.received().TableCreatedEvents)
+		require.Empty(t, listener.received().TableUpdatedEvents)
+		require.Empty(t, listener.received().TableDroppedEvents)
+		require.Empty(t, listener.received().FunctionCreatedEvents)
+		require.Empty(t, listener.received().FunctionUpdatedEvents)
+		require.Empty(t, listener.received().FunctionDroppedEvents)
+		require.Empty(t, listener.received().AggregateCreatedEvents)
+		require.Empty(t, listener.received().AggregateUpdatedEvents)
+		require.Empty(t, listener.received().AggregateDroppedEvents)
+		require.Empty(t, listener.received().TypeCreatedEvents)
+		require.Empty(t, listener.received().TypeUpdatedEvents)
+		require.Empty(t, listener.received().TypeDroppedEvents)
 	})
 
 	t.Run("keyspace", func(t *testing.T) {
@@ -214,13 +245,13 @@ func testSchemaEventsKeyspace(t *testing.T, session *Session, listener *schemaCh
 	require.NoError(t, err, "Expected no error creating keyspace")
 
 	require.Eventually(t, func() bool {
-		return len(listener.KeyspaceCreatedEvents) > 0
+		return len(listener.received().KeyspaceCreatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected keyspace created event to be received")
 
 	// Verify that the listener received the keyspace created event
-	require.Equal(t, ks, listener.KeyspaceCreatedEvents[0].Keyspace.Name, "Expected keyspace created event to have correct keyspace name")
-	require.Contains(t, listener.KeyspaceCreatedEvents[0].Keyspace.StrategyClass, "SimpleStrategy", "Expected keyspace created event to have correct replication class")
-	require.Equal(t, "1", listener.KeyspaceCreatedEvents[0].Keyspace.StrategyOptions["replication_factor"], "Expected keyspace created event to have correct replication factor")
+	require.Equal(t, ks, listener.received().KeyspaceCreatedEvents[0].Keyspace.Name, "Expected keyspace created event to have correct keyspace name")
+	require.Contains(t, listener.received().KeyspaceCreatedEvents[0].Keyspace.StrategyClass, "SimpleStrategy", "Expected keyspace created event to have correct replication class")
+	require.Equal(t, "1", listener.received().KeyspaceCreatedEvents[0].Keyspace.StrategyOptions["replication_factor"], "Expected keyspace created event to have correct replication factor")
 
 	listener.clear()
 
@@ -231,18 +262,18 @@ func testSchemaEventsKeyspace(t *testing.T, session *Session, listener *schemaCh
 	// and that the old and new metadata are correct
 
 	require.Eventually(t, func() bool {
-		return len(listener.KeyspaceUpdatedEvents) > 0
+		return len(listener.received().KeyspaceUpdatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected keyspace updated event to be received")
 
 	// Old metadata
-	require.Equal(t, ks, listener.KeyspaceUpdatedEvents[0].Old.Name, "Expected keyspace updated event to have correct keyspace name")
-	require.Contains(t, listener.KeyspaceUpdatedEvents[0].Old.StrategyClass, "SimpleStrategy", "Expected keyspace created event to have correct replication class")
-	require.Equal(t, "1", listener.KeyspaceUpdatedEvents[0].Old.StrategyOptions["replication_factor"], "Expected keyspace updated event to have correct old replication factor")
+	require.Equal(t, ks, listener.received().KeyspaceUpdatedEvents[0].Old.Name, "Expected keyspace updated event to have correct keyspace name")
+	require.Contains(t, listener.received().KeyspaceUpdatedEvents[0].Old.StrategyClass, "SimpleStrategy", "Expected keyspace created event to have correct replication class")
+	require.Equal(t, "1", listener.received().KeyspaceUpdatedEvents[0].Old.StrategyOptions["replication_factor"], "Expected keyspace updated event to have correct old replication factor")
 
 	// New metadata
-	require.Equal(t, ks, listener.KeyspaceUpdatedEvents[0].New.Name, "Expected keyspace updated event to have correct keyspace name")
-	require.Contains(t, listener.KeyspaceUpdatedEvents[0].New.StrategyClass, "SimpleStrategy", "Expected keyspace updated event to have correct replication class")
-	require.Equal(t, "2", listener.KeyspaceUpdatedEvents[0].New.StrategyOptions["replication_factor"], "Expected keyspace updated event to have correct new replication factor")
+	require.Equal(t, ks, listener.received().KeyspaceUpdatedEvents[0].New.Name, "Expected keyspace updated event to have correct keyspace name")
+	require.Contains(t, listener.received().KeyspaceUpdatedEvents[0].New.StrategyClass, "SimpleStrategy", "Expected keyspace updated event to have correct replication class")
+	require.Equal(t, "2", listener.received().KeyspaceUpdatedEvents[0].New.StrategyOptions["replication_factor"], "Expected keyspace updated event to have correct new replication factor")
 
 	time.Sleep(2 * time.Second)
 
@@ -255,11 +286,11 @@ func testSchemaEventsKeyspace(t *testing.T, session *Session, listener *schemaCh
 	require.NoError(t, err, "Expected no error dropping keyspace")
 
 	require.Eventually(t, func() bool {
-		return len(listener.KeyspaceDroppedEvents) > 0
+		return len(listener.received().KeyspaceDroppedEvents) > 0
 	}, time.Second*60, time.Millisecond*100, "Expected keyspace dropped event to be received")
 
 	// Verify that the listener received the keyspace dropped event
-	require.Equal(t, ks, listener.KeyspaceDroppedEvents[0].Keyspace.Name, "Expected keyspace dropped event to have correct keyspace name")
+	require.Equal(t, ks, listener.received().KeyspaceDroppedEvents[0].Keyspace.Name, "Expected keyspace dropped event to have correct keyspace name")
 }
 
 func testSchemaEventsTable(t *testing.T, session *Session, listener *schemaChangesTestListener) {
@@ -271,13 +302,13 @@ func testSchemaEventsTable(t *testing.T, session *Session, listener *schemaChang
 	require.NoError(t, err, "Expected no error creating table")
 
 	require.Eventually(t, func() bool {
-		return len(listener.TableCreatedEvents) > 0
+		return len(listener.received().TableCreatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected table created event to be received")
 
 	// Verify that the listener received the table created event
-	require.Equal(t, table, listener.TableCreatedEvents[0].Table.Name, "Expected table created event to have correct table name")
-	require.Contains(t, listener.TableCreatedEvents[0].Table.Columns, "id")
-	require.IsType(t, listener.TableCreatedEvents[0].Table.Columns["id"].Type, uuidType{})
+	require.Equal(t, table, listener.received().TableCreatedEvents[0].Table.Name, "Expected table created event to have correct table name")
+	require.Contains(t, listener.received().TableCreatedEvents[0].Table.Columns, "id")
+	require.IsType(t, listener.received().TableCreatedEvents[0].Table.Columns["id"].Type, uuidType{})
 
 	listener.clear()
 
@@ -288,27 +319,27 @@ func testSchemaEventsTable(t *testing.T, session *Session, listener *schemaChang
 	// and that the old and new metadata are correct
 
 	require.Eventually(t, func() bool {
-		return len(listener.TableUpdatedEvents) > 0
+		return len(listener.received().TableUpdatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected table updated event to be received")
 
 	// Old metadata
-	require.Equal(t, table, listener.TableUpdatedEvents[0].Old.Name, "Expected table updated event to have correct table name")
-	require.NotContains(t, listener.TableUpdatedEvents[0].Old.Columns, "name")
+	require.Equal(t, table, listener.received().TableUpdatedEvents[0].Old.Name, "Expected table updated event to have correct table name")
+	require.NotContains(t, listener.received().TableUpdatedEvents[0].Old.Columns, "name")
 
 	// New metadata
-	require.Equal(t, table, listener.TableUpdatedEvents[0].New.Name, "Expected table updated event to have correct table name")
-	require.Contains(t, listener.TableUpdatedEvents[0].New.Columns, "name")
+	require.Equal(t, table, listener.received().TableUpdatedEvents[0].New.Name, "Expected table updated event to have correct table name")
+	require.Contains(t, listener.received().TableUpdatedEvents[0].New.Columns, "name")
 
 	err = session.Query(fmt.Sprintf("DROP TABLE %s", table)).Exec()
 	require.NoError(t, err, "Expected no error dropping table")
 
 	require.Eventually(t, func() bool {
-		return len(listener.TableDroppedEvents) > 0
+		return len(listener.received().TableDroppedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected table dropped event to be received")
 
 	// Verify that the listener received the table dropped event
-	require.Equal(t, table, listener.TableDroppedEvents[0].Table.Name, "Expected table dropped event to have correct table name")
-	require.Contains(t, listener.TableDroppedEvents[0].Table.Columns, "name")
+	require.Equal(t, table, listener.received().TableDroppedEvents[0].Table.Name, "Expected table dropped event to have correct table name")
+	require.Contains(t, listener.received().TableDroppedEvents[0].Table.Columns, "name")
 }
 
 func testSchemaEventsFunction(t *testing.T, session *Session, listener *schemaChangesTestListener) {
@@ -323,11 +354,11 @@ func testSchemaEventsFunction(t *testing.T, session *Session, listener *schemaCh
 			LANGUAGE java AS '%s'`, functionName, functionBody1)).Exec()
 	require.NoError(t, err, "Expected no error creating function")
 	require.Eventually(t, func() bool {
-		return len(listener.FunctionCreatedEvents) > 0
+		return len(listener.received().FunctionCreatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected function created event to be received")
 
 	// Verify that the listener received the function created event
-	require.Equal(t, functionName, listener.FunctionCreatedEvents[0].Function.Name, "Expected function created event to have correct function name")
+	require.Equal(t, functionName, listener.received().FunctionCreatedEvents[0].Function.Name, "Expected function created event to have correct function name")
 
 	listener.clear()
 
@@ -338,21 +369,21 @@ func testSchemaEventsFunction(t *testing.T, session *Session, listener *schemaCh
 			LANGUAGE java AS '%s'`, functionName, functionBody2)).Exec()
 	require.NoError(t, err, "Expected no error creating function")
 	require.Eventually(t, func() bool {
-		return len(listener.FunctionUpdatedEvents) > 0
+		return len(listener.received().FunctionUpdatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected function updated event to be received")
 
-	require.Equal(t, functionName, listener.FunctionUpdatedEvents[0].Old.Name)
-	require.Equal(t, functionName, listener.FunctionUpdatedEvents[0].New.Name)
+	require.Equal(t, functionName, listener.received().FunctionUpdatedEvents[0].Old.Name)
+	require.Equal(t, functionName, listener.received().FunctionUpdatedEvents[0].New.Name)
 
 	listener.clear()
 
 	err = session.Query(fmt.Sprintf(`DROP FUNCTION %s (int)`, functionName)).Exec()
 	require.NoError(t, err, "Expected no error dropping function")
 	require.Eventually(t, func() bool {
-		return len(listener.FunctionDroppedEvents) > 0
+		return len(listener.received().FunctionDroppedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected function dropped event to be received")
 
-	require.Equal(t, functionName, listener.FunctionDroppedEvents[0].Function.Name)
+	require.Equal(t, functionName, listener.received().FunctionDroppedEvents[0].Function.Name)
 
 }
 
@@ -385,10 +416,10 @@ func testSchemaEventsAggregate(t *testing.T, session *Session, listener *schemaC
 	require.NoError(t, err, "Expected no error creating aggregate")
 
 	require.Eventually(t, func() bool {
-		return len(listener.AggregateCreatedEvents) > 0
+		return len(listener.received().AggregateCreatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected aggregate created event to be received")
 
-	require.Equal(t, aggName, listener.AggregateCreatedEvents[0].Aggregate.Name, "Expected aggregate created event to have correct aggregate name")
+	require.Equal(t, aggName, listener.received().AggregateCreatedEvents[0].Aggregate.Name, "Expected aggregate created event to have correct aggregate name")
 
 	listener.clear()
 
@@ -400,11 +431,11 @@ func testSchemaEventsAggregate(t *testing.T, session *Session, listener *schemaC
 	require.NoError(t, err, "Expected no error updating aggregate")
 
 	require.Eventually(t, func() bool {
-		return len(listener.AggregateUpdatedEvents) > 0
+		return len(listener.received().AggregateUpdatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected aggregate updated event to be received")
 
-	require.Equal(t, aggName, listener.AggregateUpdatedEvents[0].Old.Name, "Expected aggregate updated event to have correct old aggregate name")
-	require.Equal(t, aggName, listener.AggregateUpdatedEvents[0].New.Name, "Expected aggregate updated event to have correct new aggregate name")
+	require.Equal(t, aggName, listener.received().AggregateUpdatedEvents[0].Old.Name, "Expected aggregate updated event to have correct old aggregate name")
+	require.Equal(t, aggName, listener.received().AggregateUpdatedEvents[0].New.Name, "Expected aggregate updated event to have correct new aggregate name")
 
 	listener.clear()
 
@@ -412,10 +443,10 @@ func testSchemaEventsAggregate(t *testing.T, session *Session, listener *schemaC
 	require.NoError(t, err, "Expected no error dropping aggregate")
 
 	require.Eventually(t, func() bool {
-		return len(listener.AggregateDroppedEvents) > 0
+		return len(listener.received().AggregateDroppedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected aggregate dropped event to be received")
 
-	require.Equal(t, aggName, listener.AggregateDroppedEvents[0].Aggregate.Name, "Expected aggregate dropped event to have correct aggregate name")
+	require.Equal(t, aggName, listener.received().AggregateDroppedEvents[0].Aggregate.Name, "Expected aggregate dropped event to have correct aggregate name")
 }
 
 func testSchemaEventsType(t *testing.T, session *Session, listener *schemaChangesTestListener) {
@@ -427,12 +458,12 @@ func testSchemaEventsType(t *testing.T, session *Session, listener *schemaChange
 	require.NoError(t, err, "Expected no error creating type")
 
 	require.Eventually(t, func() bool {
-		return len(listener.TypeCreatedEvents) > 0
+		return len(listener.received().TypeCreatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected type created event to be received")
 
-	require.Equal(t, typeName, listener.TypeCreatedEvents[0].UserType.Name)
-	require.Contains(t, listener.TypeCreatedEvents[0].UserType.FieldNames, "id")
-	require.Contains(t, listener.TypeCreatedEvents[0].UserType.FieldNames, "name")
+	require.Equal(t, typeName, listener.received().TypeCreatedEvents[0].UserType.Name)
+	require.Contains(t, listener.received().TypeCreatedEvents[0].UserType.FieldNames, "id")
+	require.Contains(t, listener.received().TypeCreatedEvents[0].UserType.FieldNames, "name")
 
 	listener.clear()
 
@@ -440,21 +471,21 @@ func testSchemaEventsType(t *testing.T, session *Session, listener *schemaChange
 	require.NoError(t, err, "Expected no error updating type")
 
 	require.Eventually(t, func() bool {
-		return len(listener.TypeUpdatedEvents) > 0
+		return len(listener.received().TypeUpdatedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected type updated event to be received")
 
-	require.Equal(t, typeName, listener.TypeUpdatedEvents[0].Old.Name)
-	require.NotContains(t, listener.TypeUpdatedEvents[0].Old.FieldNames, "age")
+	require.Equal(t, typeName, listener.received().TypeUpdatedEvents[0].Old.Name)
+	require.NotContains(t, listener.received().TypeUpdatedEvents[0].Old.FieldNames, "age")
 
-	require.Equal(t, typeName, listener.TypeUpdatedEvents[0].New.Name)
-	require.Contains(t, listener.TypeUpdatedEvents[0].New.FieldNames, "age")
+	require.Equal(t, typeName, listener.received().TypeUpdatedEvents[0].New.Name)
+	require.Contains(t, listener.received().TypeUpdatedEvents[0].New.FieldNames, "age")
 
 	err = session.Query(fmt.Sprintf(`DROP TYPE %s`, typeName)).Exec()
 	require.NoError(t, err, "Expected no error dropping type")
 
 	require.Eventually(t, func() bool {
-		return len(listener.TypeDroppedEvents) > 0
+		return len(listener.received().TypeDroppedEvents) > 0
 	}, time.Second*5, time.Millisecond*100, "Expected type dropped event to be received")
 
-	require.Equal(t, typeName, listener.TypeDroppedEvents[0].UserType.Name)
+	require.Equal(t, typeName, listener.received().TypeDroppedEvents[0].UserType.Name)
 }
