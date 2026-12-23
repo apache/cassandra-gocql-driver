@@ -353,6 +353,21 @@ func TestCancel(t *testing.T) {
 	}
 }
 
+// skipWithoutLocalAddresses skips a test whose nodes listen on addresses
+// that this host does not have. Linux routes all of 127.0.0.0/8 to the
+// loopback interface, and macOS only 127.0.0.1.
+func skipWithoutLocalAddresses(t *testing.T, addresses []string) {
+	t.Helper()
+
+	for _, address := range addresses {
+		listener, err := net.Listen("tcp", net.JoinHostPort(address, "0"))
+		if err != nil {
+			t.Skipf("cannot listen on %s: %v", address, err)
+		}
+		listener.Close()
+	}
+}
+
 type testQueryObserver struct {
 	metrics map[string]*hostMetrics
 	logger  StructuredLogger
@@ -433,6 +448,7 @@ func TestQueryMultinodeWithMetrics(t *testing.T) {
 		"127.0.0.2",
 		"127.0.0.3",
 	}
+	skipWithoutLocalAddresses(t, addresses)
 	// Can do with 1 context for all servers
 	ctx := context.Background()
 	for _, ip := range addresses {
@@ -510,6 +526,7 @@ func TestSpeculativeExecution(t *testing.T) {
 		"127.0.0.2",
 		"127.0.0.3",
 	}
+	skipWithoutLocalAddresses(t, addresses)
 	// Can do with 1 context for all servers
 	ctx := context.Background()
 	for _, ip := range addresses {
