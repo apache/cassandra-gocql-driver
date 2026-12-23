@@ -146,9 +146,11 @@ func (c cassVersion) String() string {
 	return fmt.Sprintf("v%d.%d.%d", c.Major, c.Minor, c.Patch)
 }
 
+// nodeUpDelay returns how long to wait before connecting to a node that
+// reported itself UP. Before CASSANDRA-8236, fixed in 2.2, a node reported
+// itself UP before it accepted client connections.
 func (c cassVersion) nodeUpDelay() time.Duration {
-	if c.Major >= 2 && c.Minor >= 2 {
-		// CASSANDRA-8236
+	if c.AtLeast(2, 2, 0) {
 		return 0
 	}
 
