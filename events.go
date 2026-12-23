@@ -219,10 +219,12 @@ func (s *Session) startPoolFill(host *HostInfo) {
 
 // handlePoolConnected marks the host of pool up once pool has connected to it.
 // A pool that was closed or replaced no longer represents its host, and
-// leaves the host's state alone.
+// leaves the host's state alone. The policy has been told of the host when
+// this returns: Session.init asks its ReadyPolicy as soon as the host's fill
+// returns.
 func (s *Session) handlePoolConnected(pool *hostConnPool) {
 	if s.pool.markHostUp(pool) {
-		go s.handleNodeConnected(pool.host)
+		s.handleNodeConnected(pool.host)
 	}
 }
 
