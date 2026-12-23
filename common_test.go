@@ -148,6 +148,9 @@ func createKeyspaceWithRF(tb testing.TB, cluster *ClusterConfig, keyspace string
 	c := *cluster
 	c.Keyspace = "system"
 	c.Timeout = 30 * time.Second
+	// The first test to create a session creates the keyspace with its own
+	// configuration, and its schema listeners must not hear of that keyspace.
+	c.Metadata.SchemaListener = SchemaListenersConfig{}
 	session, err := c.CreateSession()
 	if err != nil {
 		panic(err)

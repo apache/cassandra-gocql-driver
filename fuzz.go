@@ -30,8 +30,6 @@ package gocql
 import "bytes"
 
 func Fuzz(data []byte) int {
-	var bw bytes.Buffer
-
 	r := bytes.NewReader(data)
 
 	head, err := readHeader(r, make([]byte, 9))
@@ -39,8 +37,8 @@ func Fuzz(data []byte) int {
 		return 0
 	}
 
-	framer := newFramer(r, &bw, nil, byte(head.version))
-	err = framer.readFrame(&head)
+	framer := newFramer(nil, head.version.version(), GlobalTypes)
+	err = framer.readFrame(r, &head)
 	if err != nil {
 		return 0
 	}
