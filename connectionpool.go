@@ -395,22 +395,14 @@ func (pool *hostConnPool) Close() {
 	}
 	pool.closed = true
 
-	// ensure we dont try to reacquire the lock in handleError
-	// TODO: improve this as the following can happen
-	// 1) we have locked pool.mu write lock
-	// 2) conn.Close calls conn.closeWithError(nil)
-	// 3) conn.closeWithError calls conn.Close() which returns an error
-	// 4) conn.closeWithError calls pool.HandleError with the error from conn.Close
-	// 5) pool.HandleError tries to lock pool.mu
-	// deadlock
-
 	// empty the pool
 	conns := pool.conns
 	pool.conns = nil
 
 	pool.mu.Unlock()
 
-	// close the connections
+	// Close the connections without holding pool.mu: closing a connection can
+	// call HandleError, which takes it.
 	for _, conn := range conns {
 		conn.Close()
 	}
@@ -599,18 +591,21 @@ func (pool *hostConnPool) connect() (err error) {
 		}
 	}
 
-	// add the Conn to the pool
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
-	if pool.closed {
-		conn.Close()
-		return nil
-	}
-
-	pool.conns = append(pool.conns, conn)
-
+	pool.addConn(conn)
 	return nil
+}
+
+// addConn adds conn to the pool, or closes it if the pool is closed.
+func (pool *hostConnPool) addConn(conn *Conn) {
+	pool.mu.Lock()
+	if pool.closed {
+		pool.mu.Unlock()
+		// Closing conn can call HandleError, which takes pool.mu.
+		conn.Close()
+		return
+	}
+	pool.conns = append(pool.conns, conn)
+	pool.mu.Unlock()
 }
 
 // handle any error from a Conn
