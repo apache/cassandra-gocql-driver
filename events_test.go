@@ -28,9 +28,15 @@
 package gocql
 
 import (
+	"context"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEventDebounce(t *testing.T) {
@@ -56,5 +62,67 @@ func TestEventDebounce(t *testing.T) {
 	wg.Wait()
 	if eventCount != eventsSeen {
 		t.Fatalf("expected to see %d events but got %d", eventCount, eventsSeen)
+	}
+}
+
+// A server names the node of an UP or DOWN event by an address of its own,
+// which is not the address the session connects to the node at.
+func TestSessionFindsHostOfStatusChangeEvent(t *testing.T) {
+	native := net.ParseIP("192.0.2.1")
+	nodeToNode := net.ParseIP("198.51.100.1")
+
+	tests := []struct {
+		name    string
+		eventIP net.IP
+	}{
+		{name: "native address, as Cassandra sends", eventIP: native},
+		{name: "node-to-node address, as ScyllaDB sends", eventIP: nodeToNode},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewTestServer(t, defaultProto, context.Background())
+			defer srv.Stop()
+
+			listener := &hostDownCounter{}
+			cluster := testCluster(defaultProto, srv.Address)
+			cluster.NumConns = 1
+			cluster.ReconnectInterval = 0
+			cluster.Metadata.HostListener.HostStateChangeListener = listener
+			session, err := cluster.CreateSession()
+			require.NoError(t, err)
+			defer session.Close()
+
+			srvAddr, srvPort, err := net.SplitHostPort(srv.Address)
+			require.NoError(t, err)
+			port, err := strconv.Atoi(srvPort)
+			require.NoError(t, err)
+			host := &HostInfo{
+				hostId:           "host",
+				connectAddress:   net.ParseIP(srvAddr),
+				port:             port,
+				rpcAddress:       native,
+				broadcastAddress: nodeToNode,
+				// A version that reports itself UP once it accepts connections,
+				// so the session reconnects without waiting.
+				version: cassVersion{Major: 2, Minor: 2},
+			}
+			_, exists := session.ring.addHostIfMissing(host)
+			require.False(t, exists)
+			session.startPoolFill(host)
+			pool, ok := session.pool.getPool(host)
+			require.True(t, ok)
+			waitForFill(t, pool)
+
+			session.handleNodeDown(tt.eventIP, port)
+			require.False(t, host.IsUp(), "host marked down")
+			_, ok = session.pool.getPool(host)
+			assert.False(t, ok, "pool of the host marked down")
+			assert.EqualValues(t, 1, listener.downs.Load(), "hosts reported down")
+
+			session.handleNodeUp(tt.eventIP, port)
+			require.Eventually(t, host.IsUp, 5*time.Second, time.Millisecond, "host marked up")
+			_, ok = session.pool.getPool(host)
+			assert.True(t, ok, "pool of the host marked up")
+		})
 	}
 }

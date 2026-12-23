@@ -243,8 +243,9 @@ func (h *HostInfo) connectAddressLocked() (net.IP, string) {
 
 // nodeToNodeAddress returns address broadcasted between node to nodes.
 // It's either `broadcast_address` if host info is read from system.local or `peer` if read from system.peers.
-// This IP address is also part of CQL Event emitted on topology/status changes,
-// but does not uniquely identify the node in case multiple nodes use the same IP address.
+// ScyllaDB names a node by this IP address in the CQL Event it emits on topology/status changes,
+// and Cassandra by the node's native address. It does not uniquely identify the node in case
+// multiple nodes use the same IP address.
 func (h *HostInfo) nodeToNodeAddress() net.IP {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
