@@ -28,6 +28,10 @@
 package lz4
 
 import (
+	"encoding/binary"
+	"math"
+	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
@@ -54,6 +58,72 @@ func TestLZ4Compressor(t *testing.T) {
 	encoded, err := c.AppendCompressedWithLength(nil, original)
 	require.NoError(t, err)
 	decoded, err = c.AppendDecompressedWithLength(nil, encoded)
+	require.NoError(t, err)
+	require.Equal(t, original, decoded)
+}
+
+// requireLengthRejected checks that decompress fails without allocating for
+// the length it was given.
+func requireLengthRejected(t *testing.T, decompress func() ([]byte, error)) {
+	t.Helper()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := decompress()
+	runtime.ReadMemStats(&after)
+
+	require.ErrorIs(t, err, lz4.ErrInvalidSourceShortBuffer)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "bytes allocated for the stated length")
+}
+
+// TestLZ4Compressor_LengthBlockCannotHold decompresses blocks whose stated
+// length is more than a block of their size decompresses to.
+func TestLZ4Compressor_LengthBlockCannotHold(t *testing.T) {
+	type lengthTest struct {
+		name   string
+		length uint32
+		block  []byte
+	}
+	tests := []lengthTest{
+		{name: "1 GiB from 8 bytes", length: 1 << 30, block: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{name: "more than a 32-bit int holds", length: math.MaxUint32, block: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{name: "empty block", length: 5},
+	}
+	if strconv.IntSize == 32 {
+		// A block this long can decompress to 2 GiB, which only a 64-bit
+		// int holds.
+		tests = append(tests, lengthTest{name: "2 GiB from 9 MiB", length: 1 << 31, block: make([]byte, 9<<20)})
+	}
+
+	var c LZ4Compressor
+	for _, tt := range tests {
+		withLength := binary.BigEndian.AppendUint32(nil, tt.length)
+		withLength = append(withLength, tt.block...)
+
+		t.Run(tt.name+"/length in the block", func(t *testing.T) {
+			requireLengthRejected(t, func() ([]byte, error) {
+				return c.AppendDecompressedWithLength(nil, withLength)
+			})
+		})
+		t.Run(tt.name+"/length given", func(t *testing.T) {
+			requireLengthRejected(t, func() ([]byte, error) {
+				return c.AppendDecompressed(nil, tt.block, tt.length)
+			})
+		})
+	}
+}
+
+// TestLZ4Compressor_MostCompressibleInput decompresses a block that expands
+// by nearly as much as a lz4 block can.
+func TestLZ4Compressor_MostCompressibleInput(t *testing.T) {
+	var c LZ4Compressor
+	original := make([]byte, 1<<20)
+
+	encoded, err := c.AppendCompressedWithLength(nil, original)
+	require.NoError(t, err)
+	require.Greater(t, len(original)/(len(encoded)-dataLengthSize), 250, "expansion of the block")
+
+	decoded, err := c.AppendDecompressedWithLength(nil, encoded)
 	require.NoError(t, err)
 	require.Equal(t, original, decoded)
 }

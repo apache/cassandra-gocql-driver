@@ -27,6 +27,7 @@ package lz4
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -48,6 +49,21 @@ func (s LZ4Compressor) Name() string {
 }
 
 const dataLengthSize = 4
+
+// maxExpansion is the most a lz4 block can expand when decompressed: a byte
+// of a match length adds at most 255 bytes to the output.
+const maxExpansion = 255
+
+// checkUncompressedLength rejects a length that a block of blockLength bytes
+// cannot decompress to, or that an int cannot hold. The length is read from
+// the connection, and is checked before it is allocated.
+func checkUncompressedLength(uncompressedLength uint32, blockLength int) error {
+	length := uint64(uncompressedLength)
+	if length > maxExpansion*uint64(blockLength) || length > math.MaxInt {
+		return lz4.ErrInvalidSourceShortBuffer
+	}
+	return nil
+}
 
 func (s LZ4Compressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
 	maxLength := lz4.CompressBlockBound(len(src))
@@ -74,9 +90,13 @@ func (s LZ4Compressor) AppendDecompressedWithLength(dst, src []byte) ([]byte, er
 	if uncompressedLength == 0 {
 		return nil, nil
 	}
+	block := src[dataLengthSize:]
+	if err := checkUncompressedLength(uncompressedLength, len(block)); err != nil {
+		return nil, err
+	}
 	oldDstLen := len(dst)
 	dst = grow(dst, int(uncompressedLength))
-	n, err := lz4.UncompressBlock(src[dataLengthSize:], dst[oldDstLen:])
+	n, err := lz4.UncompressBlock(block, dst[oldDstLen:])
 	return dst[:oldDstLen+n], err
 
 }
@@ -98,6 +118,9 @@ func (s LZ4Compressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 func (s LZ4Compressor) AppendDecompressed(dst, src []byte, uncompressedLength uint32) ([]byte, error) {
 	if uncompressedLength == 0 {
 		return nil, nil
+	}
+	if err := checkUncompressedLength(uncompressedLength, len(src)); err != nil {
+		return nil, err
 	}
 	oldDstLen := len(dst)
 	dst = grow(dst, int(uncompressedLength))
