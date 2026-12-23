@@ -768,13 +768,6 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	framer := newFramer(c.compressor, c.version, c.session.types)
 
 	err = framer.readFrame(r, &head)
-	if err != nil {
-		// only net errors should cause the connection to be closed. Though
-		// cassandra returning corrupt frames will be returned here as well.
-		if _, ok := err.(net.Error); ok {
-			return err
-		}
-	}
 
 	// we either, return a response to the caller, the caller timedout, or the
 	// connection has closed. Either way we should never block indefinatly here
@@ -783,6 +776,13 @@ func (c *Conn) processFrame(ctx context.Context, r io.Reader) error {
 	case <-call.timeout:
 		c.releaseStream(call)
 	case <-ctx.Done():
+	}
+
+	// A body that was not read to its end closes the connection: the rest of
+	// it would be read as the next frame's header.
+	var readErr *frameReadError
+	if errors.As(err, &readErr) {
+		return err
 	}
 
 	return nil

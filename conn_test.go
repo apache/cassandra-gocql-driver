@@ -750,6 +750,116 @@ func TestStream0(t *testing.T) {
 	}
 }
 
+// failingConnReader reads data, and then fails with err.
+type failingConnReader struct {
+	net.Conn
+	data *bytes.Reader
+	err  error
+}
+
+func (r *failingConnReader) Read(p []byte) (int, error) {
+	if r.data.Len() == 0 {
+		return 0, r.err
+	}
+	return r.data.Read(p)
+}
+
+func (r *failingConnReader) SetTimeout(time.Duration) {}
+
+func (r *failingConnReader) GetTimeout() time.Duration { return 0 }
+
+// TestConnRecvFrameBodyReadError receives a response whose body cannot be
+// read. A request that is still waiting gets the error. When the body was not
+// read to its end, recv returns the error too, for which serve closes the
+// connection.
+func TestConnRecvFrameBodyReadError(t *testing.T) {
+	const stream = 1
+	readTimeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	// The connection of a HostDialer can fail with any error.
+	notNetError := errors.New("transport failed")
+
+	response := newFramer(nil, protoVersion4, GlobalTypes)
+	response.writeHeader(0, opResult, stream)
+	response.writeInt(resultKindVoid)
+	response.buf[0] |= 0x80
+	require.NoError(t, response.finish())
+
+	compressedWithoutCompressor := append([]byte(nil), response.buf...)
+	compressedWithoutCompressor[1] |= flagCompress
+
+	oversized := append([]byte(nil), response.buf[:frameHeadSize]...)
+	binary.BigEndian.PutUint32(oversized[5:], maxFrameSize+1)
+
+	negativeLength := append([]byte(nil), response.buf[:frameHeadSize]...)
+	binary.BigEndian.PutUint32(negativeLength[5:], 1<<31)
+
+	cutShort := response.buf[:len(response.buf)-1]
+
+	tests := []struct {
+		name string
+		// received is what the connection reads before its reads fail with
+		// readErr.
+		received []byte
+		readErr  error
+		// timedOut is whether the request gave up before its response came.
+		timedOut bool
+		// wantFatal is whether recv returns the error.
+		wantFatal bool
+	}{
+		{name: "body cut short by a read timeout", received: cutShort, readErr: readTimeout, wantFatal: true},
+		{name: "body cut short after the request timed out", received: cutShort, readErr: readTimeout, timedOut: true, wantFatal: true},
+		{name: "body cut short by an error that is no net.Error", received: cutShort, readErr: notNetError, wantFatal: true},
+		{name: "oversized body cannot be discarded", received: oversized, readErr: readTimeout, wantFatal: true},
+		{name: "negative body length", received: negativeLength, wantFatal: true},
+		{name: "body cannot be decompressed", received: compressedWithoutCompressor, readErr: readTimeout},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			call := &callReq{
+				timeout:  make(chan struct{}),
+				streamID: stream,
+				resp:     make(chan callResp, 1),
+			}
+			if tt.timedOut {
+				// Nothing receives from a request that timed out.
+				call.resp = make(chan callResp)
+				close(call.timeout)
+			}
+			conn := &Conn{
+				r:       &failingConnReader{data: bytes.NewReader(tt.received), err: tt.readErr},
+				calls:   map[int]*callReq{stream: call},
+				version: protoVersion4,
+				streams: streams.New(protoVersion4),
+				session: &Session{types: GlobalTypes},
+				logger:  NewLogger(LogLevelNone),
+			}
+
+			err := conn.recv(context.Background(), true)
+
+			if !tt.timedOut {
+				select {
+				case resp := <-call.resp:
+					require.Error(t, resp.err, "the request gets the error")
+					if tt.wantFatal && tt.readErr != nil {
+						require.ErrorIs(t, resp.err, tt.readErr)
+					}
+				default:
+					t.Fatal("the request was not given the error")
+				}
+			}
+			if !tt.wantFatal {
+				require.NoError(t, err, "the connection is at the next frame")
+				return
+			}
+			require.Error(t, err, "the connection is not at the next frame")
+			if tt.readErr != nil {
+				require.ErrorIs(t, err, tt.readErr)
+			}
+		})
+	}
+}
+
 func TestContext_Timeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
