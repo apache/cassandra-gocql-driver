@@ -468,8 +468,9 @@ func (pool *hostConnPool) fill() {
 			pool.fillingStopped(err)
 			return
 		}
-		// notify the session that this node is connected
-		go pool.session.handleNodeConnected(pool.host)
+		// notify the session that this node is connected, before returning:
+		// Session.init asks its ReadyPolicy as soon as the host's fill returns
+		pool.session.handleNodeConnected(pool.host)
 
 		// filled one
 		fillCount--
