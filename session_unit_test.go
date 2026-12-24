@@ -29,7 +29,10 @@ package gocql
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestAsyncSessionInit(t *testing.T) {
@@ -57,4 +60,63 @@ func TestAsyncSessionInit(t *testing.T) {
 	if err := db.Query("void").Exec(); err != nil {
 		t.Fatalf("unexpected error from void")
 	}
+}
+
+// unansweredDialer dials one address and keeps the dials to all others waiting
+// until released is closed, as hosts that do not answer do.
+type unansweredDialer struct {
+	answers  string
+	released chan struct{}
+}
+
+func (d *unansweredDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if addr == d.answers {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, addr)
+	}
+	select {
+	case <-d.released:
+		return nil, errors.New("host does not answer")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestSessionInitReturnsWhenPolicyIsReady checks that creating a session
+// returns once its ReadyPolicy is ready, without waiting for the hosts that do
+// not answer.
+func TestSessionInitReturnsWhenPolicyIsReady(t *testing.T) {
+	srv := NewTestServer(t, defaultProto, context.Background())
+	defer srv.Stop()
+
+	released := make(chan struct{})
+	cluster := testCluster(defaultProto, srv.Address, "127.0.0.2:9999", "127.0.0.3:9999")
+	cluster.PoolConfig.HostSelectionPolicy = SingleHostReadyPolicy(RoundRobinHostPolicy())
+	cluster.Dialer = &unansweredDialer{answers: srv.Address, released: released}
+	// Once released, the hosts that do not answer are given up at once.
+	cluster.ReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 1}
+
+	type result struct {
+		session *Session
+		err     error
+	}
+	created := make(chan result, 1)
+	go func() {
+		session, err := cluster.CreateSession()
+		created <- result{session, err}
+	}()
+
+	var res result
+	select {
+	case res = <-created:
+		close(released)
+	case <-time.After(5 * time.Second):
+		t.Error("CreateSession waited for hosts that do not answer although the policy was ready")
+		close(released)
+		res = <-created
+	}
+	if res.err != nil {
+		t.Fatalf("CreateSession: %v", res.err)
+	}
+	res.session.Close()
 }

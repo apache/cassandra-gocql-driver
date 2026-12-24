@@ -146,9 +146,11 @@ func (c cassVersion) String() string {
 	return fmt.Sprintf("v%d.%d.%d", c.Major, c.Minor, c.Patch)
 }
 
+// nodeUpDelay returns how long to wait before connecting to a node that
+// reported itself UP. Before CASSANDRA-8236, fixed in 2.2, a node reported
+// itself UP before it accepted client connections.
 func (c cassVersion) nodeUpDelay() time.Duration {
-	if c.Major >= 2 && c.Minor >= 2 {
-		// CASSANDRA-8236
+	if c.AtLeast(2, 2, 0) {
 		return 0
 	}
 
@@ -182,6 +184,12 @@ type HostInfo struct {
 	state            nodeState
 	schemaVersion    string
 	tokens           []string
+
+	// untranslatedAddress is the connect address the host reported before
+	// translator, the session's AddressTranslator, translated it. Both are
+	// nil when the address was not translated.
+	untranslatedAddress net.IP
+	translator          AddressTranslator
 }
 
 // NewHostInfoFromAddrPort creates HostInfo with provided connectAddress and port.
@@ -243,8 +251,9 @@ func (h *HostInfo) connectAddressLocked() (net.IP, string) {
 
 // nodeToNodeAddress returns address broadcasted between node to nodes.
 // It's either `broadcast_address` if host info is read from system.local or `peer` if read from system.peers.
-// This IP address is also part of CQL Event emitted on topology/status changes,
-// but does not uniquely identify the node in case multiple nodes use the same IP address.
+// ScyllaDB names a node by this IP address in the CQL Event it emits on topology/status changes,
+// and Cassandra by the node's native address. It does not uniquely identify the node in case
+// multiple nodes use the same IP address.
 func (h *HostInfo) nodeToNodeAddress() net.IP {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -446,6 +455,10 @@ func (h *HostInfo) update(from *HostInfo) {
 	if h.tokens == nil {
 		h.tokens = from.tokens
 	}
+	if h.translator == nil {
+		h.untranslatedAddress = from.untranslatedAddress
+		h.translator = from.translator
+	}
 }
 
 func (h *HostInfo) IsUp() bool {
@@ -475,6 +488,24 @@ func (h *HostInfo) ConnectAddressAndPort() string {
 	defer h.mu.RUnlock()
 	addr, _ := h.connectAddressLocked()
 	return net.JoinHostPort(addr.String(), strconv.Itoa(h.port))
+}
+
+// ConnectAddressForPort returns the address and port at which to reach port
+// on the host, for a port the host advertises for its own address, such as
+// one in the SUPPORTED options of its connections. When
+// ClusterConfig.AddressTranslator translated the host's address, it is
+// applied to the untranslated address and port, as it is for the CQL port;
+// otherwise the result is ConnectAddress and port. A HostDialer that connects
+// to a port other than Port must use it.
+func (h *HostInfo) ConnectAddressForPort(port int) (net.IP, int) {
+	h.mu.RLock()
+	untranslated, translator := h.untranslatedAddress, h.translator
+	addr, _ := h.connectAddressLocked()
+	h.mu.RUnlock()
+	if translator == nil {
+		return addr, port
+	}
+	return translator.Translate(untranslated, port)
 }
 
 func (h *HostInfo) String() string {
@@ -698,10 +729,13 @@ func newHostInfoFromRow(s *Session, defaultAddr net.IP, defaultPort int, row map
 	host.connectAddress, _ = host.connectAddressLocked()
 
 	if s != nil && s.cfg.AddressTranslator != nil {
-		ip, port := s.cfg.translateAddressPort(host.ConnectAddress(), host.port, s.logger)
+		untranslated := host.ConnectAddress()
+		ip, port := s.cfg.translateAddressPort(untranslated, host.port, s.logger)
 		if !validIpAddr(ip) {
-			return nil, fmt.Errorf("invalid host address (before translation: %v:%v, after translation: %v:%v)", host.ConnectAddress(), host.port, ip.String(), port)
+			return nil, fmt.Errorf("invalid host address (before translation: %v:%v, after translation: %v:%v)", untranslated, host.port, ip.String(), port)
 		}
+		host.untranslatedAddress = untranslated
+		host.translator = s.cfg.AddressTranslator
 		host.connectAddress = ip
 		host.port = port
 	}

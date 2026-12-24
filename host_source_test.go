@@ -34,6 +34,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUnmarshalCassVersion(t *testing.T) {
@@ -83,6 +86,30 @@ func TestCassVersionBefore(t *testing.T) {
 		}
 	}
 
+}
+
+func TestCassVersionNodeUpDelay(t *testing.T) {
+	tests := []struct {
+		version cassVersion
+		delay   time.Duration
+	}{
+		{cassVersion{2, 1, 22, ""}, 10 * time.Second},
+		{cassVersion{2, 2, 0, ""}, 0},
+		{cassVersion{2, 2, 19, ""}, 0},
+		{cassVersion{3, 0, 8, ""}, 0},
+		{cassVersion{3, 11, 19, ""}, 0},
+		{cassVersion{4, 0, 20, ""}, 0},
+		{cassVersion{4, 1, 11, ""}, 0},
+		{cassVersion{5, 0, 8, ""}, 0},
+	}
+
+	for _, test := range tests {
+		t.Run(test.version.String(), func(t *testing.T) {
+			if delay := test.version.nodeUpDelay(); delay != test.delay {
+				t.Errorf("expected a delay of %v, got %v", test.delay, delay)
+			}
+		})
+	}
 }
 
 func TestNewHostInfoFromRow(t *testing.T) {
@@ -549,4 +576,37 @@ func TestErrorBroadcaster_StopWithoutBroadcast(t *testing.T) {
 	if loadedVal := result.Load(); loadedVal != nil {
 		t.Errorf(loadedVal.(error).Error())
 	}
+}
+
+func TestHostInfoConnectAddressForPort(t *testing.T) {
+	// Two nodes behind one public address, each reached through its own range
+	// of ports.
+	public := net.ParseIP("203.0.113.1")
+	offsets := map[string]int{"10.0.0.1": 0, "10.0.0.2": 1}
+	// A port the nodes serve besides the CQL port.
+	const otherPort = 9142
+	s := &Session{logger: nopLoggerSingleton}
+	s.cfg.AddressTranslator = AddressTranslatorFunc(func(addr net.IP, port int) (net.IP, int) {
+		return public, port + offsets[addr.String()]
+	})
+
+	for addr, offset := range offsets {
+		host, err := newHostInfoFromRow(s, nil, 9042, map[string]interface{}{
+			"rpc_address": net.ParseIP(addr),
+			"host_id":     MustRandomUUID(),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, public.String(), host.ConnectAddress().String())
+		assert.Equal(t, 9042+offset, host.Port())
+
+		ip, port := host.ConnectAddressForPort(otherPort)
+		assert.Equal(t, public.String(), ip.String(), "node %s", addr)
+		assert.Equal(t, otherPort+offset, port, "node %s", addr)
+	}
+
+	contactPoint, err := NewHostInfoFromAddrPort(net.ParseIP("10.0.0.3"), 9042)
+	require.NoError(t, err)
+	ip, port := contactPoint.ConnectAddressForPort(otherPort)
+	assert.Equal(t, "10.0.0.3", ip.String(), "addresses that were not translated are used as they are")
+	assert.Equal(t, otherPort, port)
 }

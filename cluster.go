@@ -31,15 +31,20 @@ import (
 	"time"
 )
 
-// PoolConfig configures the connection pool used by the driver, it defaults to
-// using a round-robin host selection policy and a round-robin connection selection
-// policy for each host.
+// PoolConfig configures the connection pool used by the driver. By default it
+// selects hosts round-robin, and uses the least busy connection to a host.
 type PoolConfig struct {
 	// HostSelectionPolicy sets the policy for selecting which host to use for a
 	// given query (default: RoundRobinHostPolicy())
 	// It is not supported to use a single HostSelectionPolicy in multiple sessions
 	// (even if you close the old session before using in a new session).
 	HostSelectionPolicy HostSelectionPolicy
+
+	// ConnSelectionPolicy sets how the connections to each host are organized
+	// and which of them serves a request (default: SingleSlotConnPolicy()).
+	// It is not supported to use a single ConnSelectionPolicy in multiple
+	// sessions.
+	ConnSelectionPolicy ConnSelectionPolicy
 }
 
 // MetadataCacheMode controls how the driver reads and caches schema metadata from Cassandra system tables.
@@ -146,7 +151,13 @@ type ClusterConfig struct {
 	// during session initialization AND it will attempt
 	// to fill each pool afterward asynchronously if NumConns > 1.
 	// Notice: There is no guarantee that pool filling will be finished in the initialization phase.
-	// Also, it describes a maximum number of connections at the same time.
+	// With the default ConnSelectionPolicy, it is also the maximum number of
+	// connections to a host at the same time.
+	//
+	// When the ConnSelectionPolicy divides a host's connections into several
+	// slots, each slot gets ceil(NumConns/slots) connections, so a host has at
+	// least one connection per slot. While the pool fills the slots it may
+	// also hold up to twice as many spare connections as the host has slots.
 	// Default: 2
 	NumConns int
 

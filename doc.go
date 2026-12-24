@@ -381,6 +381,21 @@
 //
 // RackAwareRoundRobinPolicy can be combined with TokenAwareHostPolicy in the same way as DCAwareRoundRobinPolicy.
 //
+// # Connection selection within a host
+//
+// By default all connections to a host are interchangeable, and a query uses the least busy one. Servers that serve
+// each connection from one of several CPU cores can do less work when a query arrives on the connection of the core
+// that stores its data. A [ConnSelectionPolicy] divides each host's connections into slots according to the SUPPORTED
+// options the server reports on every connection, and tells the driver which slot should serve a query:
+//
+//	cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.DCAwareRoundRobinPolicy("dc1"))
+//	cluster.PoolConfig.ConnSelectionPolicy = myPolicy
+//
+// The driver learns a host's slots from its first connection, then keeps every slot filled with
+// ceil(NumConns/slots) connections. The server decides which slot a new connection lands in. Connections that land in
+// a slot that is already full are kept as spares while other slots are empty, and are closed once every slot is full.
+// If new connections keep landing in full slots, the driver stops trying and tries again after ReconnectInterval.
+//
 // # Executing queries
 //
 // Create queries with [Session.Query]. Query values must not be reused between different executions and must not be

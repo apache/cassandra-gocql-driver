@@ -258,6 +258,8 @@ func TestStartupTimeout(t *testing.T) {
 	// so we know CreateSession() is using the ConnectTimeout
 	cluster.Timeout = time.Second * 5
 	cluster.ConnectTimeout = 600 * time.Millisecond
+	// A single attempt, so the elapsed time measures ConnectTimeout alone
+	cluster.ReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 0}
 
 	// Create session should timeout during connect attempt
 	_, err := cluster.CreateSession()
@@ -408,7 +410,7 @@ func TestQueryRetry(t *testing.T) {
 		t.Fatalf("expected error")
 	}
 
-	requests := atomic.LoadInt64(&srv.nKillReq)
+	requests := srv.nKillReq.Load()
 	attempts := iter.Attempts()
 	if requests != int64(attempts) {
 		t.Fatalf("expected requests %v to match query attempts %v", requests, attempts)
@@ -462,7 +464,7 @@ func TestQueryMultinodeWithMetrics(t *testing.T) {
 	for i, ip := range addresses {
 		host := &HostInfo{connectAddress: net.ParseIP(ip)}
 		observedMetrics := observer.GetMetrics(host)
-		requests := int(atomic.LoadInt64(&nodes[i].nKillReq))
+		requests := int(nodes[i].nKillReq.Load())
 
 		if requests != observedMetrics.Attempts {
 			t.Fatalf("expected observed attempts %v to match server requests %v on host %v", observedMetrics.Attempts, requests, ip)
@@ -536,9 +538,9 @@ func TestSpeculativeExecution(t *testing.T) {
 	if err := qry.Exec(); err != nil {
 		t.Errorf("The query failed with '%v'!\n", err)
 	}
-	requests1 := atomic.LoadInt64(&nodes[0].nKillReq)
-	requests2 := atomic.LoadInt64(&nodes[1].nKillReq)
-	requests3 := atomic.LoadInt64(&nodes[2].nKillReq)
+	requests1 := nodes[0].nKillReq.Load()
+	requests2 := nodes[1].nKillReq.Load()
+	requests3 := nodes[2].nKillReq.Load()
 
 	// Spec Attempts == 1, so expecting to see only 1 regular + 1 speculative = 2 nodes attempted
 	if requests1 != 0 && requests2 != 0 && requests3 != 0 {
@@ -1068,6 +1070,8 @@ type newTestServerOpts struct {
 
 	customRequestHandler       func(srv *TestServer, reqFrame, respFrame *framer) error
 	dontFailOnProtocolMismatch bool
+	// supported returns the SUPPORTED options sent on conn, when set.
+	supported func(conn net.Conn) map[string][]string
 }
 
 func (nts newTestServerOpts) newServer(t testing.TB, ctx context.Context) *TestServer {
@@ -1095,6 +1099,7 @@ func (nts newTestServerOpts) newServer(t testing.TB, ctx context.Context) *TestS
 
 		customRequestHandler:       nts.customRequestHandler,
 		dontFailOnProtocolMismatch: nts.dontFailOnProtocolMismatch,
+		supported:                  nts.supported,
 	}
 
 	go srv.closeWatch()
@@ -1147,7 +1152,7 @@ type TestServer struct {
 	TimeoutOnStartup int32
 	t                testing.TB
 	listen           net.Listener
-	nKillReq         int64
+	nKillReq         atomic.Int64
 
 	protocol   byte
 	headerSize int
@@ -1163,6 +1168,8 @@ type TestServer struct {
 	// customRequestHandler allows overriding the default request handling for testing purposes.
 	customRequestHandler       func(srv *TestServer, reqFrame, respFrame *framer) error
 	dontFailOnProtocolMismatch bool
+	// supported returns the SUPPORTED options sent on a connection, when set.
+	supported func(conn net.Conn) map[string][]string
 }
 
 func (srv *TestServer) closeWatch() {
@@ -1288,7 +1295,11 @@ func (srv *TestServer) process(conn net.Conn, reqFrame *framer, useProtoV5, star
 		respFrame.writeHeader(0, opReady, head.stream)
 	case opOptions:
 		respFrame.writeHeader(0, opSupported, head.stream)
-		respFrame.writeShort(0)
+		if srv.supported != nil {
+			respFrame.writeStringMultiMap(srv.supported(conn))
+		} else {
+			respFrame.writeShort(0)
+		}
 	case opQuery:
 		query, err := reqFrame.readLongString()
 		if err != nil {
@@ -1301,7 +1312,7 @@ func (srv *TestServer) process(conn net.Conn, reqFrame *framer, useProtoV5, star
 		}
 		switch strings.ToLower(first) {
 		case "kill":
-			atomic.AddInt64(&srv.nKillReq, 1)
+			srv.nKillReq.Add(1)
 			respFrame.writeHeader(0, opError, head.stream)
 			respFrame.writeInt(0x1001)
 			respFrame.writeString("query killed")
@@ -1329,8 +1340,8 @@ func (srv *TestServer) process(conn net.Conn, reqFrame *framer, useProtoV5, star
 			}()
 			return
 		case "speculative":
-			atomic.AddInt64(&srv.nKillReq, 1)
-			if atomic.LoadInt64(&srv.nKillReq) > 3 {
+			srv.nKillReq.Add(1)
+			if srv.nKillReq.Load() > 3 {
 				respFrame.writeHeader(0, opResult, head.stream)
 				respFrame.writeInt(resultKindVoid)
 				respFrame.writeString("speculative query success on the node " + srv.Address)

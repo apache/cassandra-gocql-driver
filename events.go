@@ -195,7 +195,7 @@ func (s *Session) handleNodeUp(eventIp net.IP, eventPort int) {
 	s.logger.Info("Node is UP.",
 		NewLogFieldStringer("event_ip", eventIp), NewLogFieldInt("event_port", eventPort))
 
-	host, ok := s.ring.getHostByIP(eventIp.String())
+	host, ok := s.ring.hostByEventAddress(eventIp)
 	if !ok {
 		s.debounceRingRefresh()
 		return
@@ -212,16 +212,39 @@ func (s *Session) handleNodeUp(eventIp net.IP, eventPort int) {
 }
 
 func (s *Session) startPoolFill(host *HostInfo) {
-	// we let the pool call handleNodeConnected to change the host state
+	// we let the pool call handlePoolConnected to change the host state
 	s.pool.addHost(host)
 	s.policy.AddHost(host)
 }
 
+// handlePoolConnected marks the host of pool up once pool has connected to it.
+// A pool that was closed or replaced no longer represents its host, and
+// leaves the host's state alone. The policy has been told of the host when
+// this returns: Session.init asks its ReadyPolicy as soon as the host's fill
+// returns.
+func (s *Session) handlePoolConnected(pool *hostConnPool) {
+	if s.pool.markHostUp(pool) {
+		s.handleNodeConnected(pool.host)
+	}
+}
+
+// handlePoolDown marks the host of pool down once pool has lost every
+// connection to it and failed to reconnect, if the conviction policy agrees.
+// A pool that was closed or replaced leaves the host's state alone.
+func (s *Session) handlePoolDown(pool *hostConnPool, err error) {
+	if !s.pool.isCurrent(pool) || !s.cfg.ConvictionPolicy.AddFailure(err, pool.host) {
+		return
+	}
+	if s.pool.removePool(pool) {
+		s.markHostDown(pool.host)
+	}
+}
+
+// handleNodeConnected reports host, which its pool marked up, to the host
+// selection policy and the host listeners.
 func (s *Session) handleNodeConnected(host *HostInfo) {
 	s.logger.Debug("Pool connected to node.",
 		NewLogFieldIP("host_addr", host.ConnectAddress()), NewLogFieldInt("port", host.Port()), NewLogFieldString("host_id", host.HostID()))
-
-	host.setState(NodeUp)
 
 	if !s.cfg.filterHost(host) {
 		s.policy.HostUp(host)
@@ -229,22 +252,36 @@ func (s *Session) handleNodeConnected(host *HostInfo) {
 	}
 }
 
+// handleNodeDown handles a DOWN event for the node that the event names by ip.
 func (s *Session) handleNodeDown(ip net.IP, port int) {
-	s.logger.Warning("Node is DOWN.",
-		NewLogFieldIP("host_addr", ip), NewLogFieldInt("port", port))
-
-	host, ok := s.ring.getHostByIP(ip.String())
-	if ok {
-		host.setState(NodeDown)
-		if s.cfg.filterHost(host) {
-			return
-		}
-
-		s.policy.HostDown(host)
-		hostID := host.HostID()
-		s.pool.removeHost(hostID)
-		s.hostListeners.OnHostDown(HostDownEvent{Host: host})
+	host, ok := s.ring.hostByEventAddress(ip)
+	if !ok {
+		s.logger.Debug("Ignoring DOWN event for unknown node.",
+			NewLogFieldIP("host_addr", ip), NewLogFieldInt("port", port))
+		return
 	}
+	s.handleHostDown(host)
+}
+
+// handleHostDown marks host down and stops using it until it is reconnected.
+func (s *Session) handleHostDown(host *HostInfo) {
+	s.pool.removeHost(host.HostID())
+	s.markHostDown(host)
+}
+
+// markHostDown marks host down, once its pool has been removed.
+func (s *Session) markHostDown(host *HostInfo) {
+	host.setState(NodeDown)
+
+	s.logger.Warning("Node is DOWN.",
+		NewLogFieldIP("host_addr", host.ConnectAddress()), NewLogFieldInt("port", host.Port()), NewLogFieldString("host_id", host.HostID()))
+
+	if s.cfg.filterHost(host) {
+		return
+	}
+
+	s.policy.HostDown(host)
+	s.hostListeners.OnHostDown(HostDownEvent{Host: host})
 }
 
 const (

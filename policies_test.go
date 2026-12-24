@@ -37,6 +37,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -802,6 +804,56 @@ func TestHostPolicy_TokenAware_RackAware(t *testing.T) {
 	expectNoMoreHosts(t, iter)
 }
 
+// With a rack-aware fallback, the replicas outside the local rack are tried
+// tier by tier: other racks of the local data center, then other data centers.
+// A data center with one rack leaves the first of those tiers empty.
+func TestHostPolicy_TokenAware_RackAware_NoReplicaInOtherLocalRacks(t *testing.T) {
+	const keyspace = "myKeyspace"
+	policy := TokenAwareHostPolicy(RackAwareRoundRobinPolicy("local", "a"), NonLocalReplicasFallback())
+	policyInternal := policy.(*tokenAwareHostPolicy)
+	policyInternal.getKeyspaceName = func() string { return keyspace }
+
+	hosts := [...]*HostInfo{
+		{hostId: "0", connectAddress: net.IPv4(10, 0, 0, 1), tokens: []string{"10"}, dataCenter: "local", rack: "a"},
+		{hostId: "1", connectAddress: net.IPv4(10, 0, 0, 2), tokens: []string{"20"}, dataCenter: "remote", rack: "a"},
+		{hostId: "2", connectAddress: net.IPv4(10, 0, 0, 3), tokens: []string{"30"}, dataCenter: "local", rack: "a"},
+		{hostId: "3", connectAddress: net.IPv4(10, 0, 0, 4), tokens: []string{"40"}, dataCenter: "remote", rack: "a"},
+	}
+	for _, host := range hosts {
+		policy.AddHost(host)
+	}
+
+	keyspaceMeta := &KeyspaceMetadata{
+		Name:          keyspace,
+		StrategyClass: "NetworkTopologyStrategy",
+		StrategyOptions: map[string]interface{}{
+			"class":  "NetworkTopologyStrategy",
+			"local":  1,
+			"remote": 1,
+		},
+	}
+	keyspaceMeta.placementStrategy = getStrategy(keyspaceMeta, nopLoggerSingleton)
+	policyInternal.getSchemaMeta = func() *schemaMeta {
+		return &schemaMeta{
+			keyspaceMeta: map[string]*KeyspaceMetadata{
+				keyspace: keyspaceMeta,
+			},
+		}
+	}
+	policy.SetPartitioner("OrderedPartitioner")
+
+	query := &Query{}
+	query.getKeyspace = func() string { return keyspace }
+	query.RoutingKey([]byte("05"))
+	iter := policy.Pick(newInternalQuery(query, nil))
+
+	expectHosts(t, "replica in the local rack", iter, "0")
+	expectHosts(t, "replica in another data center", iter, "1")
+	expectHosts(t, "other host in the local rack", iter, "2")
+	expectHosts(t, "other host in another data center", iter, "3")
+	expectNoMoreHosts(t, iter)
+}
+
 // TestHostPolicy_TokenAware_MultiKeyspace tests that token-aware routing works
 // for queries to keyspaces other than the session's default keyspace.
 func TestHostPolicy_TokenAware_MultiKeyspace(t *testing.T) {
@@ -1098,4 +1150,45 @@ func TestHostPolicy_TokenAware_TopologyChangeUpdatesAllKeyspaces(t *testing.T) {
 			t.Error("other keyspace still has removed host in replica map - STALE after topology change!")
 		}
 	})
+}
+
+func TestHostPolicy_TokenAware_SelectedHostsCarryRoutingToken(t *testing.T) {
+	wantToken := murmur3Partitioner{}.Hash([]byte("routing-key"))
+
+	tests := []struct {
+		name          string
+		opts          []func(*tokenAwareHostPolicy)
+		wantWithToken int
+	}{
+		{name: "local replicas", wantWithToken: 3},
+		{name: "local and remote replicas", opts: []func(*tokenAwareHostPolicy){NonLocalReplicasFallback()}, wantWithToken: 6},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy, qry := newBenchTokenAwarePolicy(t, tt.opts...)
+
+			var picked []SelectedHost
+			next := policy.Pick(qry)
+			for host := next(); host != nil; host = next() {
+				picked = append(picked, host)
+			}
+			assert.Len(t, picked, 6)
+
+			seen := make(map[*HostInfo]bool)
+			for i, host := range picked {
+				// Hosts returned early must stay valid after later ones were returned.
+				assert.False(t, seen[host.Info()], "host %s returned twice", host.Info().HostID())
+				seen[host.Info()] = true
+
+				replica, ok := host.(*tokenSelectedHost)
+				if i < tt.wantWithToken {
+					if assert.True(t, ok, "replica %d has no routing token", i) {
+						assert.Equal(t, wantToken, replica.iter.token)
+					}
+				} else {
+					assert.False(t, ok, "fallback host %d has a routing token", i)
+				}
+			}
+		})
+	}
 }

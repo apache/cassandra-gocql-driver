@@ -745,85 +745,124 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 		}
 	}
 
-	var (
-		fallbackIter NextHost
-		i, j, k      int
-		remote       [][]*HostInfo
-		tierer       HostTierer
-		tiererOk     bool
-		maxTier      uint
-	)
+	it := &tokenAwareHostIter{
+		policy:   t,
+		qry:      qry,
+		token:    token,
+		replicas: replicas,
+	}
+	if tierer, ok := t.fallback.(HostTierer); ok {
+		it.tierer = tierer
+		if t.nonLocalReplicasFallback {
+			it.remote = make([][]*HostInfo, tierer.MaxHostTier())
+		}
+	} else if t.nonLocalReplicasFallback {
+		it.remote = make([][]*HostInfo, 1)
+	}
+	it.selected = it.selectedBuf[:0]
+	return it.next
+}
 
-	if tierer, tiererOk = t.fallback.(HostTierer); tiererOk {
-		maxTier = tierer.MaxHostTier()
-	} else {
-		maxTier = 1
+// tokenSelectedHost is a replica chosen for a request's routing token. The
+// token lets connection selection route the request within the host.
+type tokenSelectedHost struct {
+	host *HostInfo
+	iter *tokenAwareHostIter
+}
+
+func (h *tokenSelectedHost) Info() *HostInfo { return h.host }
+func (h *tokenSelectedHost) Mark(error)      {}
+
+// tokenAwareHostIter yields the local replicas of a token, then (with
+// NonLocalReplicasFallback) the remote replicas by tier, then the hosts of the
+// fallback policy that were not yet returned. Iteration state lives in this one
+// allocation, and the SelectedHost values returned for the first replicas point
+// into selectedBuf, so the common case of using the first replica allocates
+// nothing more. Pointers returned earlier stay valid when selected grows.
+type tokenAwareHostIter struct {
+	policy   *tokenAwareHostPolicy
+	qry      ExecutableStatement
+	token    token
+	replicas []*HostInfo
+	tierer   HostTierer
+	remote   [][]*HostInfo
+	i, j, k  int
+
+	selected    []tokenSelectedHost
+	selectedBuf [3]tokenSelectedHost
+
+	// fallback and used are only needed once all replicas have been tried.
+	fallback NextHost
+	used     map[*HostInfo]bool
+}
+
+func (it *tokenAwareHostIter) next() SelectedHost {
+	t := it.policy
+	for it.i < len(it.replicas) {
+		h := it.replicas[it.i]
+		it.i++
+
+		var tier uint
+		if it.tierer != nil {
+			tier = it.tierer.HostTier(h)
+		} else if t.fallback.IsLocal(h) {
+			tier = 0
+		} else {
+			tier = 1
+		}
+
+		if tier != 0 {
+			if t.nonLocalReplicasFallback {
+				it.remote[tier-1] = append(it.remote[tier-1], h)
+			}
+			continue
+		}
+
+		if h.IsUp() {
+			return it.selectReplica(h)
+		}
 	}
 
 	if t.nonLocalReplicasFallback {
-		remote = make([][]*HostInfo, maxTier)
-	}
-
-	used := make(map[*HostInfo]bool, len(replicas))
-	return func() SelectedHost {
-		for i < len(replicas) {
-			h := replicas[i]
-			i++
-
-			var tier uint
-			if tiererOk {
-				tier = tierer.HostTier(h)
-			} else if t.fallback.IsLocal(h) {
-				tier = 0
-			} else {
-				tier = 1
-			}
-
-			if tier != 0 {
-				if t.nonLocalReplicasFallback {
-					remote[tier-1] = append(remote[tier-1], h)
-				}
+		for it.j < len(it.remote) {
+			// A tier can be empty, as when no other rack of the local
+			// data center holds a replica.
+			if it.k >= len(it.remote[it.j]) {
+				it.j++
+				it.k = 0
 				continue
 			}
+			h := it.remote[it.j][it.k]
+			it.k++
 
 			if h.IsUp() {
-				used[h] = true
-				return (*selectedHost)(h)
+				return it.selectReplica(h)
 			}
 		}
-
-		if t.nonLocalReplicasFallback {
-			for j < len(remote) && k < len(remote[j]) {
-				h := remote[j][k]
-				k++
-
-				if k >= len(remote[j]) {
-					j++
-					k = 0
-				}
-
-				if h.IsUp() {
-					used[h] = true
-					return (*selectedHost)(h)
-				}
-			}
-		}
-
-		if fallbackIter == nil {
-			// fallback
-			fallbackIter = t.fallback.Pick(qry)
-		}
-
-		// filter the token aware selected hosts from the fallback hosts
-		for fallbackHost := fallbackIter(); fallbackHost != nil; fallbackHost = fallbackIter() {
-			if !used[fallbackHost.Info()] {
-				used[fallbackHost.Info()] = true
-				return fallbackHost
-			}
-		}
-
-		return nil
 	}
+
+	if it.fallback == nil {
+		it.fallback = t.fallback.Pick(it.qry)
+		it.used = make(map[*HostInfo]bool, len(it.selected))
+		for i := range it.selected {
+			it.used[it.selected[i].host] = true
+		}
+	}
+
+	// filter the token aware selected hosts from the fallback hosts
+	for fallbackHost := it.fallback(); fallbackHost != nil; fallbackHost = it.fallback() {
+		if !it.used[fallbackHost.Info()] {
+			it.used[fallbackHost.Info()] = true
+			return fallbackHost
+		}
+	}
+
+	return nil
+}
+
+func (it *tokenAwareHostIter) selectReplica(h *HostInfo) SelectedHost {
+	it.selected = append(it.selected, tokenSelectedHost{host: h, iter: it})
+	return &it.selected[len(it.selected)-1]
 }
 
 // Always require metadata for token-aware host selection.
@@ -1063,7 +1102,12 @@ func (e *SimpleConvictionPolicy) Reset(host *HostInfo) {}
 // can be attempted after connection error. The interface allows gocql users
 // to implement their own logic to determine how to attempt reconnection.
 type ReconnectionPolicy interface {
+	// GetInterval returns how long to wait before the next retry of a failed
+	// connection attempt. currentRetry is the number of retries already made,
+	// from 0 before the first retry to GetMaxRetries()-1 before the last.
 	GetInterval(currentRetry int) time.Duration
+	// GetMaxRetries returns how many times a failed connection attempt is
+	// retried.
 	GetMaxRetries() int
 }
 
@@ -1097,7 +1141,7 @@ func (e *ExponentialReconnectionPolicy) GetInterval(currentRetry int) time.Durat
 	if max < e.InitialInterval {
 		max = math.MaxInt16 * time.Second
 	}
-	return getExponentialTime(e.InitialInterval, max, currentRetry)
+	return getExponentialTime(e.InitialInterval, max, currentRetry+1)
 }
 
 func (e *ExponentialReconnectionPolicy) GetMaxRetries() int {
